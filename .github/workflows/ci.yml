@@ -17,16 +17,16 @@ jobs:
         os: [ubuntu-latest, windows-latest, macos-latest]
         python-version: ["3.11", "3.12", "3.13"]
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       # The macOS python.org build that actions/setup-python installs lacks
       # sqlite3 extension loading, which sqlite-vec needs; uv's managed CPython
       # has it. Linux and Windows keep setup-python.
       - if: runner.os != 'macOS'
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@v7
         with:
           python-version: ${{ matrix.python-version }}
       - if: runner.os == 'macOS'
-        uses: astral-sh/setup-uv@v6
+        uses: astral-sh/setup-uv@v10.4.2
       - if: runner.os == 'macOS'
         shell: bash
         env:
@@ -60,7 +60,7 @@ jobs:
       run:
         shell: bash
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - run: |
           echo "VENV=$RUNNER_TEMP/m" >> "$GITHUB_ENV"
           if [ "$RUNNER_OS" = Windows ]; then echo "BIN=Scripts" >> "$GITHUB_ENV"; else echo "BIN=bin" >> "$GITHUB_ENV"; fi
@@ -68,11 +68,11 @@ jobs:
       # sqlite3 extension loading, which sqlite-vec needs; uv's managed CPython
       # has it. Linux and Windows keep setup-python.
       - if: runner.os != 'macOS'
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@v7
         with:
           python-version: "3.12"
       - if: runner.os == 'macOS'
-        uses: astral-sh/setup-uv@v6
+        uses: astral-sh/setup-uv@v10.4.2
       - if: runner.os == 'macOS'
         shell: bash
         env:
@@ -101,7 +101,7 @@ jobs:
       run:
         shell: bash
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - run: |
           echo "VENV=$RUNNER_TEMP/v" >> "$GITHUB_ENV"
           if [ "$RUNNER_OS" = Windows ]; then echo "BIN=Scripts" >> "$GITHUB_ENV"; else echo "BIN=bin" >> "$GITHUB_ENV"; fi
@@ -109,11 +109,11 @@ jobs:
       # sqlite3 extension loading, which sqlite-vec needs; uv's managed CPython
       # has it. Linux and Windows keep setup-python.
       - if: runner.os != 'macOS'
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@v7
         with:
           python-version: "3.12"
       - if: runner.os == 'macOS'
-        uses: astral-sh/setup-uv@v6
+        uses: astral-sh/setup-uv@v10.4.2
       - if: runner.os == 'macOS'
         shell: bash
         env:
@@ -143,16 +143,16 @@ jobs:
       matrix:
         os: [ubuntu-latest, windows-latest, macos-latest]
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       # The macOS python.org build that actions/setup-python installs lacks
       # sqlite3 extension loading, which sqlite-vec needs; uv's managed CPython
       # has it. Linux and Windows keep setup-python.
       - if: runner.os != 'macOS'
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@v7
         with:
           python-version: "3.12"
       - if: runner.os == 'macOS'
-        uses: astral-sh/setup-uv@v6
+        uses: astral-sh/setup-uv@v10.4.2
       - if: runner.os == 'macOS'
         shell: bash
         env:
@@ -168,7 +168,7 @@ jobs:
       - if: runner.os == 'Linux'
         run: pip install -e ".[dev,torch]"
       - id: hf-cache
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: ~/.cache/huggingface
           key: hf-${{ runner.os }}-${{ hashFiles('src/seekr/config.py', 'src/seekr/provision.py') }}
@@ -193,7 +193,7 @@ jobs:
       run:
         shell: bash
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - run: |
           echo "VENV=$RUNNER_TEMP/s" >> "$GITHUB_ENV"
           if [ "$RUNNER_OS" = Windows ]; then echo "BIN=Scripts" >> "$GITHUB_ENV"; else echo "BIN=bin" >> "$GITHUB_ENV"; fi
@@ -208,11 +208,11 @@ jobs:
       # sqlite3 extension loading, which sqlite-vec needs; uv's managed CPython
       # has it. Linux and Windows keep setup-python.
       - if: runner.os != 'macOS'
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@v7
         with:
           python-version: "3.12"
       - if: runner.os == 'macOS'
-        uses: astral-sh/setup-uv@v6
+        uses: astral-sh/setup-uv@v10.4.2
       - if: runner.os == 'macOS'
         shell: bash
         env:
