@@ -335,7 +335,7 @@ def test_terminal_model_check_releases_lane_before_job_is_visible(
     with _service(config_path, tmp_path) as service:
         first = _wait_job(service, service.start_model_check())
         assert first.state == "succeeded"
-        assert service.status().activity == {"lane": "idle", "job_id": None}
+        assert service.status().activity == {"lane": "idle", "job_id": None, "watch_paused": False}
 
         second = _wait_job(service, service.start_model_check())
         assert second.state == "succeeded"
@@ -351,7 +351,7 @@ def test_terminal_index_job_releases_lane_before_job_is_visible(
     with _service(config_path, tmp_path) as service:
         first = _wait_job(service, service.start_index())
         assert first.state == "succeeded"
-        assert service.status().activity == {"lane": "idle", "job_id": None}
+        assert service.status().activity == {"lane": "idle", "job_id": None, "watch_paused": False}
 
         second = _wait_job(service, service.start_model_check())
         assert second.state == "succeeded"
@@ -542,7 +542,7 @@ def test_status_missing_empty_ready_incompatible_and_error(tmp_path: Path) -> No
         assert missing.daemon["present"] is False
         assert missing.service == {"running": False, "pid": None, "version": None}
         assert missing.to_dict()["service"] == missing.service
-        assert missing.activity == {"lane": "idle", "job_id": None}
+        assert missing.activity == {"lane": "idle", "job_id": None, "watch_paused": False}
         assert not missing_db.exists()
         assert built == []
 
@@ -682,7 +682,7 @@ class _StaticIndexer:
     def __init__(self, report: SyncReport) -> None:
         self.report = report
 
-    def sync(self, roots):
+    def sync(self, roots, *, on_file=None):
         del roots
         return self.report
 
@@ -741,7 +741,7 @@ class _PausingIndexer:
         self.release = threading.Event()
         self.report = report or SyncReport(unchanged=1)
 
-    def sync(self, roots):
+    def sync(self, roots, *, on_file=None):
         del roots
         self.started.set()
         if not self.release.wait(10.0):
@@ -778,7 +778,7 @@ def test_engine_lane_busy_keyword_bypass_and_status_real_first_index(
 
         job_id = service.start_index()
         assert paused.started.wait(5.0)
-        assert service.status().activity == {"lane": "index", "job_id": job_id}
+        assert service.status().activity == {"lane": "index", "job_id": job_id, "watch_paused": False}
 
         with pytest.raises(ApiError) as raised:
             service.start_index()
@@ -801,7 +801,7 @@ def test_engine_lane_busy_keyword_bypass_and_status_real_first_index(
         paused.release.set()
         finished = _wait_job(service, job_id)
         assert finished.state == "succeeded"
-        assert service.status().activity == {"lane": "idle", "job_id": None}
+        assert service.status().activity == {"lane": "idle", "job_id": None, "watch_paused": False}
 
 
 class _PausingRealIndexer(Indexer):
@@ -914,7 +914,7 @@ def test_daemon_first_bypasses_lane_and_local_fallback_uses_use_daemon_false(
     ) as service:
         result = service.search(SearchRequest("alpha", mode="hybrid"))
         assert [hit.chunk_id for hit in result.hits] == [999]
-        assert service.status().activity == {"lane": "idle", "job_id": None}
+        assert service.status().activity == {"lane": "idle", "job_id": None, "watch_paused": False}
         assert local_calls == []
 
     with _service(
@@ -1225,7 +1225,7 @@ def test_start_index_rejects_quant_mismatch_without_opening_store(
         assert raised.value.code == "incompatible_index"
         assert opened == []
         assert built == built_after_search
-        assert service.status().activity == {"lane": "idle", "job_id": None}
+        assert service.status().activity == {"lane": "idle", "job_id": None, "watch_paused": False}
 
 
 def test_index_preflight_order(tmp_path: Path) -> None:
@@ -2241,7 +2241,9 @@ def test_start_download_job_scrubs_offline_env_keeps_last_50_lines_and_handles_f
     ):
         job_id = service.start_download()
         assert entered.wait(5.0)
-        assert service.status().activity == {"lane": "download", "job_id": job_id}
+        assert service.status().activity == {
+            "lane": "download", "job_id": job_id, "watch_paused": False,
+        }
         with pytest.raises(ApiError) as raised:
             service.start_download()
         assert _error_code(raised.value) == "busy"
@@ -2249,7 +2251,7 @@ def test_start_download_job_scrubs_offline_env_keeps_last_50_lines_and_handles_f
         failed = _wait_job(service, job_id)
         assert failed.state == "failed"
         assert "network unreachable" in (failed.error or "")
-        assert service.status().activity == {"lane": "idle", "job_id": None}
+        assert service.status().activity == {"lane": "idle", "job_id": None, "watch_paused": False}
 
 
 def test_start_download_success_resets_unavailable_model_state(tmp_path: Path) -> None:

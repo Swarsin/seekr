@@ -1,0 +1,19 @@
+[[permission]]
+identifier = "allow-startup-state"
+description = "Read startup status and token-free diagnostics."
+commands.allow = ["startup_state"]
+
+[[permission]]
+identifier = "allow-service-session"
+description = "Bootstrap the exact service origin only."
+commands.allow = ["get_service_session", "desktop_ready"]
+
+[[permission]]
+identifier = "allow-main-controls"
+description = "Main window settings and native folder picker."
+commands.allow = ["get_desktop_settings", "set_desktop_settings", "pick_folder", "check_updates_now", "install_update"]
+
+[[permission]]
+identifier = "allow-quick-controls"
+description = "Quick-search navigation only."
+commands.allow = ["show_in_main", "hide_quick"]

@@ -5,7 +5,7 @@
   --------------------------------------------------
   Colour   paper #FDFDFC (page), paper-shade #F1F3F2 (status panel, filters),
            ink #16191D (text), ink-soft #4B525A (secondary text),
-           ink-faint #636A72 (hints), rule #D3D8DC (hairlines),
+           ink-faint #454B51 (hints), rule #D3D8DC (hairlines),
            blue #1E4A9E (the single accent: actions, focus, locators),
            blue-wash #E3EAF6 (query highlights). Alert/caution colours are
            functional only and never decorative.
@@ -24,13 +24,14 @@
   --sheet: #ffffff;
   --ink: #16191d;
   --ink-soft: #4b525a;
-  --ink-faint: #636a72;
+  --ink-faint: #454b51;
   --rule: #d3d8dc;
   --rule-strong: #aeb5bb;
   --blue: #1e4a9e;
   --blue-deep: #163a7d;
   --blue-wash: #e3eaf6;
-  --alert: #9a2a1c;
+  --on-blue: #ffffff;
+  --alert: #8d2517;
   --alert-wash: #fbeeeb;
   --caution: #6f4a00;
   --caution-wash: #fbf3e1;
@@ -126,7 +127,7 @@ code {
   top: -3rem;
   padding: var(--space-2) var(--space-3);
   background: var(--blue);
-  color: #fff;
+  color: var(--on-blue);
   border-radius: var(--radius);
   z-index: 10;
 }
@@ -258,11 +259,8 @@ code {
   margin-bottom: var(--space-4);
 }
 
-.view-heading:focus {
-  outline: none;
-}
-
 .view-heading:focus-visible {
+  outline: none;
   box-shadow: none;
   text-decoration: underline;
   text-decoration-color: var(--blue);
@@ -341,7 +339,7 @@ select:disabled {
 
 .button-primary {
   background: var(--blue);
-  color: #fff;
+  color: var(--on-blue);
 }
 
 .button-primary:hover {
@@ -764,8 +762,9 @@ select:disabled {
   margin-top: var(--space-4);
 }
 
-.add-result:focus {
-  outline: none;
+.add-result:focus-visible {
+  outline: 2px solid var(--blue);
+  outline-offset: 2px;
 }
 
 /* ---------- Status panel ---------- */
@@ -1127,7 +1126,7 @@ select:disabled {
 .spread-chip.is-active {
   background: var(--blue);
   border-color: var(--blue);
-  color: #fff;
+  color: var(--on-blue);
   font-weight: 600;
 }
 
@@ -1161,11 +1160,8 @@ select:disabled {
   box-shadow: inset 3px 0 0 var(--blue);
 }
 
-.hit:focus {
-  outline: none;
-}
-
 .hit:focus-visible {
+  outline: none;
   box-shadow: var(--focus);
 }
 
@@ -1442,5 +1438,37 @@ select:disabled {
   .button:disabled {
     border-color: GrayText;
     color: GrayText;
+  }
+}
+
+/* App flows reuse the workspace's paper, ink, blue and system type. */
+#wizard h3 { margin: var(--space-5) 0 var(--space-3); }
+#wizard progress { width: 100%; accent-color: var(--blue); }
+#wizard-error, #settings-error, #settings-shortcut-error { color: var(--alert); margin-top: var(--space-4); }
+#settings { max-width: var(--measure); }
+#settings form { margin: var(--space-5) 0; padding-bottom: var(--space-5); border-bottom: 1px solid var(--rule); }
+#settings input:not([type="checkbox"]), #settings-diagnostics { width: 100%; }
+#settings form > label { display: flex; align-items: center; gap: var(--space-2); min-height: 44px; }
+#settings-diagnostics { box-sizing: border-box; background: var(--sheet); color: var(--ink); border: 1px solid var(--rule); padding: var(--space-3); }
+.settings-actions { display: flex; flex-wrap: wrap; gap: var(--space-3); margin: var(--space-4) 0; }
+#wizard .button, #settings .button, .quick-mode .button { min-height: 44px; }
+.quick-mode .masthead, .quick-mode .status-panel, .quick-mode .modes,
+.quick-mode .filters, .quick-mode .course-filters, .quick-mode .spread-strip { display: none; }
+.quick-mode .layout { display: block; padding: var(--space-4); }
+.quick-mode .workspace { max-width: none; }
+.quick-mode .view-heading { font-size: var(--step-1); margin-bottom: var(--space-3); }
+.quick-mode .hit { padding: var(--space-3) 0; }
+.quick-mode .hit-path, .quick-mode .hit-locator, .quick-mode .hit-copy { display: none; }
+.quick-mode .hit-snippet { font-size: var(--step--1); }
+
+@media (prefers-color-scheme: dark) {
+  :root {
+    --paper: #14191f; --paper-shade: #1d252e; --sheet: #19212a;
+    --ink: #edf2f7; --ink-soft: #c0cbd6; --ink-faint: #a3afbc;
+    --rule: #475461; --rule-strong: #71808e;
+    --blue: #94b9ff; --blue-deep: #bbd2ff; --blue-wash: #253b60;
+    --on-blue: #0b1220;
+    --alert: #ffb4a6; --alert-wash: #44251f;
+    --caution: #f1d28d; --caution-wash: #3b321e;
   }
 }

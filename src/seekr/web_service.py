@@ -216,6 +216,7 @@ class _JobRecord:
     finished_monotonic: float | None = None
     report: dict[str, object] | None = None
     error: str | None = None
+    progress: dict[str, object] | None = None
 
 
 class _KeywordEmbedder:
@@ -261,6 +262,8 @@ class WebService:
         on_roots_changed: Callable[[], None] | None = None,
         reindex_runner: Callable[[Callable[[], Any]], Any] | None = None,
         service_identity: Mapping[str, object] | None = None,
+        watch_control: Callable[[bool], None] | None = None,
+        watch_paused: Callable[[], bool] | None = None,
     ) -> None:
         """Configure the backend; heavy modules load only when used.
 
@@ -292,6 +295,8 @@ class WebService:
         self._on_shutdown = on_shutdown
         self._on_roots_changed = on_roots_changed
         self._reindex_runner = reindex_runner
+        self._watch_control = watch_control
+        self._watch_paused = watch_paused
         self._service_status: dict[str, object] = (
             dict(NO_SERVICE)
             if service_identity is None
@@ -552,7 +557,57 @@ class WebService:
 
     def _activity(self) -> dict[str, object]:
         with self._state_lock:
-            return {"lane": self._lane_kind or "idle", "job_id": self._lane_job_id}
+            return {
+                "lane": self._lane_kind or "idle", "job_id": self._lane_job_id,
+                "watch_paused": bool(self._watch_paused and self._watch_paused()),
+            }
+
+    def set_watch_paused(self, paused: bool) -> dict[str, object]:
+        self._reject_if_shutting_down()
+        if type(paused) is not bool:
+            raise ApiError(400, "invalid_request", "paused must be a boolean")
+        if self._watch_control is None:
+            raise ApiError(400, "invalid_request", "watch controls require seekr service")
+        self._watch_control(paused)
+        return {"paused": paused}
+
+    def setup_suggestions(self) -> dict[str, object]:
+        self._reject_if_shutting_down()
+        from platformdirs import user_documents_dir
+
+        path = Path(user_documents_dir())
+        return {"documents": str(path) if path.is_dir() else None}
+
+    def settings(self) -> dict[str, object]:
+        self._reject_if_shutting_down()
+        from .web_config import config_values
+
+        return config_values(self._config_path)
+
+    def set_settings(self, values: dict[str, object], revision: str) -> dict[str, object]:
+        self._reject_if_shutting_down()
+        from .web_config import set_config_values
+
+        # Serialize with roots/jobs/watcher writes and apply live config before
+        # releasing the lane, exactly as for a root change.
+        with self.lane("index"), self._config_write_lock:
+            result = set_config_values(self._config_path, values, revision)
+            if self._on_roots_changed is not None:
+                self._on_roots_changed()
+            return result
+
+    def scan_roots(self) -> dict[str, object]:
+        self._reject_if_shutting_down()
+        from .setup_flow import scan_roots
+
+        cfg = self._load_config()
+        with self.lane("index"):
+            summary = scan_roots(cfg.roots, cfg)
+        return {
+            "files": summary.total,
+            "files_by_kind": summary.files_by_kind,
+            "modules": {key: list(weeks) for key, weeks in summary.modules.items()},
+        }
 
     # -- daemon ------------------------------------------------------------
 
@@ -657,6 +712,7 @@ class WebService:
             elapsed_ms=max(0, int(elapsed * 1000.0)),
             report=record.report,
             error=record.error,
+            progress=dict(record.progress) if record.progress is not None else None,
         )
 
     def job(self, job_id: str) -> JobView:
@@ -2009,6 +2065,23 @@ class WebService:
         state = "failed"
         report_payload: dict[str, object] | None = None
         error: str | None = "index job stopped unexpectedly"
+        processed = 0
+
+        def on_file(path: Path) -> None:
+            # Indexer's callback reports preparation, before batched embedding
+            # and commit. Never label these files "indexed" or invent a total.
+            nonlocal processed
+            processed += 1
+            with self._state_lock:
+                self._jobs[job_id].progress = {
+                    "phase": "preparing", "files_processed": processed,
+                    "current_file": path.name, "total": None,
+                }
+
+        with self._state_lock:
+            self._jobs[job_id].progress = {
+                "phase": "loading", "files_processed": 0, "current_file": None, "total": None,
+            }
         try:
             embedder, dim = self._load_model_for_lane(cfg)
             from .indexer import Indexer
@@ -2027,7 +2100,9 @@ class WebService:
                 vector_quant=cfg.vector_quant,
             )
             indexer = indexer_factory(store, embedder, cfg)
-            report = indexer.sync(list(cfg.roots if targets is None else targets))
+            report = indexer.sync(
+                list(cfg.roots if targets is None else targets), on_file=on_file
+            )
             report_payload = self._serialise_report(report)
             state = "partial" if getattr(report, "errors", []) else "succeeded"
             error = None
@@ -2036,6 +2111,11 @@ class WebService:
         except Exception as exc:  # noqa: BLE001 - report a safe job failure
             error = _safe_message(exc)
         finally:
+            with self._state_lock:
+                progress = self._jobs[job_id].progress
+                if progress is not None:
+                    progress["phase"] = "finished"
+                    progress["current_file"] = None
             try:
                 if store is not None:
                     with suppress(Exception):

@@ -79,7 +79,7 @@ STATUS_READY = StatusView(
         "roots": 2,
         "message": None,
     },
-    activity={"lane": "idle", "job_id": None},
+    activity={"lane": "idle", "job_id": None, "watch_paused": False},
 )
 
 STATUS_EMPTY = StatusView(
@@ -104,7 +104,7 @@ STATUS_EMPTY = StatusView(
         "roots": 0,
         "message": None,
     },
-    activity={"lane": "idle", "job_id": None},
+    activity={"lane": "idle", "job_id": None, "watch_paused": False},
 )
 
 STATUS_ERROR = StatusView(
@@ -129,7 +129,7 @@ STATUS_ERROR = StatusView(
         "roots": 1,
         "message": None,
     },
-    activity={"lane": "idle", "job_id": None},
+    activity={"lane": "idle", "job_id": None, "watch_paused": False},
 )
 
 ROOTS_VIEW = RootsView(
@@ -417,6 +417,32 @@ class FakeWebBackend:
         self._record("status")
         self._raise_configured("status")
         return self.status_value
+
+    def set_watch_paused(self, paused: bool) -> dict[str, object]:
+        self._record("set_watch_paused", paused=paused)
+        self._raise_configured("set_watch_paused")
+        return {"paused": paused}
+
+    def setup_suggestions(self) -> dict[str, object]:
+        self._record("setup_suggestions")
+        self._raise_configured("setup_suggestions")
+        return {"documents": None}
+
+    def settings(self) -> dict[str, object]:
+        self._record("settings")
+        self._raise_configured("settings")
+        return {"revision": FIXTURE_REVISION, "week_pattern": "week(\\d+)",
+                "course_structure": True, "poll_interval_seconds": 15}
+
+    def set_settings(self, values: dict[str, object], revision: str) -> dict[str, object]:
+        self._record("set_settings", values=values, revision=revision)
+        self._raise_configured("set_settings")
+        return {**self.settings(), **values}
+
+    def scan_roots(self) -> dict[str, object]:
+        self._record("scan_roots")
+        self._raise_configured("scan_roots")
+        return {"files": 3, "files_by_kind": {"markdown": 3}, "modules": {"ml": [1, 2]}}
 
     def roots(self) -> RootsView:
         self._record("roots")

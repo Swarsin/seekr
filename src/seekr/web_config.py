@@ -20,8 +20,8 @@ import stat
 import tempfile
 import threading
 import tomllib
-from collections.abc import Callable, Sequence
-from dataclasses import dataclass
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 from . import pathnorm
@@ -46,6 +46,133 @@ ROOTS_LIMIT = 50
 ROOT_PATH_BYTES = 4096
 _MISSING_REVISION = hashlib.sha256(b"").hexdigest()
 _WRITE_LOCK = threading.Lock()
+SETTINGS_KEYS = frozenset({"week_pattern", "course_structure", "poll_interval_seconds"})
+
+
+def config_values(config_path: Path) -> dict[str, object]:
+    """Return editable settings and their byte revision from one snapshot."""
+    with _WRITE_LOCK:
+        path = _absolute(config_path)
+        raw = _read_raw(path)
+        cfg = _load_validated(path)
+        if _current_raw(path) != raw:
+            raise ApiError(409, "stale_config", "config changed; reload settings")
+        return {"revision": _revision(raw), **{key: getattr(cfg, key) for key in SETTINGS_KEYS}}
+
+
+def set_config_values(
+    config_path: Path, values: Mapping[str, object], revision: str
+) -> dict[str, object]:
+    """CAS edit of scalar settings, preserving all unedited bytes and comments.
+
+    Like the roots editor, refuses ambiguous/multiline/quoted editable keys
+    rather than rewriting arbitrary TOML or silently losing user content.
+    """
+    unknown = set(values) - SETTINGS_KEYS
+    if unknown:
+        raise ApiError(400, "invalid_request", "unknown settings field")
+    with _WRITE_LOCK:
+        path = _absolute(config_path)
+        if path.is_symlink():
+            raise _config_invalid(path, "refusing to replace a symlink config file")
+        raw = _read_raw(path)
+        parsed = _parse_toml(raw, path)
+        if not isinstance(revision, str) or revision != _revision(raw):
+            raise ApiError(409, "stale_config", "config changed; reload settings")
+        cfg = _load_validated(path)
+        for key, value in values.items():
+            try:
+                replace(cfg, **{key: value})
+            except (ConfigError, TypeError, ValueError) as exc:
+                raise ApiError(400, "invalid_request", str(exc), {key: str(exc)}) from exc
+        expected = dict(parsed, **values)
+        text = raw.decode("utf-8")
+        edits: list[tuple[int, int, str]] = []
+        found: set[str] = set()
+        table = False
+        multiline = None
+        offset = 0
+        for raw_line in _physical_lines(text):
+            line = _line_content(raw_line)
+            visible, multiline = _visible_indices(line, multiline)
+            if line.lstrip().startswith("[") and visible:
+                table = True
+            equals = next((i for i in visible if line[i] == "="), None)
+            if equals is not None and not table:
+                key = line[:equals].strip()
+                normalized = _normalise_key(key)
+                if len(normalized) == 1 and normalized[0] in values:
+                    name = normalized[0]
+                    if key != name or name in found or multiline is not None:
+                        raise _config_invalid(path, "unsupported editable settings expression")
+                    found.add(name)
+                    start = equals + 1
+                    while start < len(line) and line[start] in " \t":
+                        start += 1
+                    # Find the real comment, not a # inside a quoted regex.
+                    comment = len(line)
+                    for i, char in enumerate(line):
+                        if char == "#":
+                            try:
+                                prefix = tomllib.loads(line[:i])
+                            except tomllib.TOMLDecodeError:
+                                continue
+                            if prefix == {name: parsed[name]}:
+                                comment = i
+                                break
+                    end = len(line[:comment].rstrip(" \t"))
+                    value = values[name]
+                    encoded = (
+                        toml_string(value) if isinstance(value, str)
+                        else str(value).lower()
+                    )
+                    edits.append((offset + start, offset + end, encoded))
+            offset += len(raw_line)
+        for start, end, encoded in reversed(edits):
+            text = text[:start] + encoded + text[end:]
+        # Prepend missing top-level keys so existing tables cannot capture them.
+        newline = _preferred_newline(text)
+        additions = []
+        for key in sorted(set(values) - found):
+            value = values[key]
+            encoded = toml_string(value) if isinstance(value, str) else str(value).lower()
+            additions.append(f"{key} = {encoded}{newline}")
+        candidate = ("".join(additions) + text).encode("utf-8")
+        if _parse_toml(candidate, path) != expected:
+            raise _config_invalid(path, "candidate settings do not match the requested change")
+        try:
+            existing_mode = stat.S_IMODE(path.stat().st_mode)
+        except FileNotFoundError:
+            existing_mode = 0o600
+        except OSError as exc:
+            raise _config_invalid(path, f"cannot inspect config file: {_safe_message(exc)}") from exc
+        temporary = None
+        try:
+            _ensure_parent(path.parent)
+            fd, name = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.", suffix=".tmp")
+            temporary = Path(name)
+            if hasattr(os, "fchmod"):  # absent on Windows before Python 3.13
+                os.fchmod(fd, existing_mode)
+            with os.fdopen(fd, "wb") as handle:
+                handle.write(candidate)
+                handle.flush()
+                os.fsync(handle.fileno())
+            _load_validated(temporary)
+            if _current_raw(path) != raw:
+                raise ApiError(409, "stale_config", "config changed; reload settings")
+            if path.is_symlink():
+                raise _config_invalid(path, "refusing to replace a symlink config file")
+            os.replace(temporary, path)
+            temporary = None
+            _fsync_directory(path.parent)
+        except OSError as exc:
+            raise ApiError(500, "config_write_failed", "could not write settings") from exc
+        finally:
+            if temporary is not None:
+                temporary.unlink(missing_ok=True)
+        updated = replace(cfg, **values)
+        return {"revision": _revision(candidate),
+                **{key: getattr(updated, key) for key in SETTINGS_KEYS}}
 
 
 @dataclass(frozen=True)

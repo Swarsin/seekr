@@ -19,6 +19,23 @@
   var DEFAULT_PER_FILE = 2;
 
   var session = { token: null, pending: null, limits: null };
+  var quickMode = window.location.pathname === "/quick";
+  var flow = null;
+  var wizardActive = false;
+  var wizardSeen = false;
+  var desktopSettings = null;
+  var desktopVersion = null;
+  var quickTimer = null;
+
+  function tauri() {
+    return window.__TAURI__ && window.__TAURI__.core ? window.__TAURI__.core : null;
+  }
+
+  function invoke(command, args) {
+    var bridge = tauri();
+    return bridge ? bridge.invoke(command, args || {}) :
+      Promise.reject(new Error("This control is available in the desktop app."));
+  }
 
   var state = {
     connected: false,
@@ -321,6 +338,15 @@
   }
 
   async function bootstrapSession() {
+    if (tauri()) {
+      var nativeSession = await invoke("get_service_session");
+      if (!nativeSession || typeof nativeSession.token !== "string" || !nativeSession.token) {
+        throw new ApiFailure("protocol", 0, "protocol", "The desktop service session is unavailable.");
+      }
+      session.token = nativeSession.token;
+      markConnected();
+      return;
+    }
     var response;
     try {
       response = await fetch("/api/session", {
@@ -492,6 +518,7 @@
       return;
     }
     await Promise.all([refreshStatus(), refreshRoots(), refreshCourse()]);
+    handleHash();
     if (state.job && !state.jobTimer) {
       pollJob();
     }
@@ -581,6 +608,17 @@
       if (data && Array.isArray(data.roots)) {
         state.roots = data;
         state.rootsError = null;
+        if (!wizardSeen && !quickMode) {
+          wizardSeen = true;
+          wizardActive = data.roots.length === 0;
+          if (wizardActive) {
+            api("GET", "/api/setup/suggestions").then(function (result) {
+              if (!byId("wizard-path").value) {
+                byId("wizard-path").value = result.data.documents || "";
+              }
+            }).catch(function () { /* The path field remains usable. */ });
+          }
+        }
       }
     } catch (err) {
       if (err.kind === "http" && seq === state.rootsSeq) {
@@ -592,6 +630,7 @@
     renderFolders();
     renderControls();
     renderResultsState();
+    renderExtra();
   }
 
   async function refreshCourse() {
@@ -908,6 +947,7 @@
     var downloadActive = Boolean(state.job && state.job.operation === "download");
     var downloadFailed = Boolean(state.lastDownload && state.lastDownload.failed);
     var shouldShow = downloadActive || downloadFailed || (!state.firstRunDismissed && (noRoots || modelUnavailable));
+    if (quickMode || tauri() || (wizardActive && !modelUnavailable)) { shouldShow = false; }
 
     show(panel, shouldShow);
     if (!shouldShow) {
@@ -1522,6 +1562,11 @@
     }
     body.k = k.value;
     body.per_file = perFile.value;
+    if (quickMode) {
+      body.k = Math.min(body.k, 8);
+      body.per_file = 1;
+      body.spread = false;
+    }
     var mod = byId("module-filter").value;
     if (mod) {
       body.module = mod;
@@ -1574,6 +1619,10 @@
   }
 
   async function runSearch() {
+    if (quickMode && quickTimer) {
+      window.clearTimeout(quickTimer);
+      quickTimer = null;
+    }
     if (state.searchInFlight) {
       if (!state.searchQueued) {
         state.searchQueued = true;
@@ -2040,6 +2089,17 @@
       return;
     }
     setActiveHit(index, false);
+    if (quickMode) {
+      var selected = state.visibleHits[index];
+      if (tauri()) {
+        invoke("show_in_main", { chunkId: selected.chunk_id }).catch(function (error) {
+          announce(error.message || String(error));
+        });
+      } else {
+        window.location.href = "/#preview=" + encodeURIComponent(String(selected.chunk_id));
+      }
+      return;
+    }
     openPreview(state.visibleHits[index]);
   }
 
@@ -2729,11 +2789,250 @@
     }
   }
 
+  // ---------------------------------------------------------------- setup & settings
+
+  function renderExtra() {
+    if (!flow) { return; }
+    var fs = flow.state;
+    show(byId("wizard"), wizardActive && !quickMode);
+    show(byId("search-form"), !wizardActive || quickMode);
+    [1, 2, 3].forEach(function (step) {
+      show(byId("wizard-step-" + step), fs.step === step);
+    });
+    setText(byId("wizard-error"), fs.error);
+    byId("wizard-path").disabled = fs.busy || fs.folderSaved;
+    byId("wizard-scan").disabled = fs.busy;
+    byId("wizard-browse").disabled = fs.busy || fs.folderSaved;
+    show(byId("wizard-browse"), Boolean(tauri()));
+    show(byId("wizard-index"), Boolean(fs.scan && fs.scan.files));
+    byId("wizard-index").disabled = fs.busy;
+    show(byId("wizard-another-folder"), Boolean(fs.savedPath) && !fs.busy && !fs.ready);
+    show(byId("wizard-retry"), fs.step === 2 && !fs.busy && Boolean(fs.error));
+    if (fs.scan) {
+      var modules = Object.keys(fs.scan.modules);
+      var weeks = {};
+      modules.forEach(function (name) { fs.scan.modules[name].forEach(function (week) { weeks[week] = true; }); });
+      byId("wizard-summary").textContent = "Found " + modules.length + " modules · " +
+        Object.keys(weeks).length + " week labels · " + fs.scan.files + " files." +
+        (fs.scan.files ? "" : " Choose a folder containing supported course files.");
+      byId("wizard-ready").textContent = fs.job && fs.job.state === "partial" ?
+        "You can search now. Some files need attention; see Index status." :
+        "Your course is ready. Try a topic from " + (modules[0] ? displayModule(modules[0]) : "your notes") + ".";
+    }
+    byId("wizard-progress-text").textContent = window.SeekrFlows.progressText(fs.job);
+    byId("wizard-progress").hidden = !fs.busy;
+    show(byId("wizard-updates"), Boolean(tauri() && desktopSettings && !desktopSettings.update_prompted));
+    setText(byId("settings-error"), fs.settingsError);
+  }
+
+  async function loadSearchSettings() {
+    if (!flow || !await flow.loadSettings()) { return; }
+    var settings = flow.state.settings;
+    byId("settings-week-pattern").value = settings.week_pattern;
+    byId("settings-poll-interval").value = settings.poll_interval_seconds;
+    byId("settings-course-labels").checked = settings.course_structure;
+  }
+
+  async function loadDesktopSettings() {
+    if (!tauri() || quickMode) { return; }
+    try {
+      var result = await invoke("get_desktop_settings");
+      desktopSettings = result.settings;
+      desktopVersion = result.version || null;
+      byId("settings-shortcut").value = desktopSettings.shortcut;
+      byId("settings-start-at-login").checked = desktopSettings.start_at_login;
+      byId("settings-update-check").checked = desktopSettings.update_check;
+      setText(byId("settings-shortcut-error"), result.shortcut_error ?
+        "The shortcut is unavailable. Choose another shortcut." : "");
+      show(byId("settings-install-update"), Boolean(result.available_update));
+      if (result.available_update) {
+        byId("settings-feedback").textContent = "seekr " + result.available_update + " is available.";
+      }
+      renderExtra();
+    } catch (error) {
+      byId("settings-feedback").textContent = error.message || String(error);
+    }
+  }
+
+  async function handleHash() {
+    if (window.location.hash === "#settings") {
+      setView("settings", false);
+      return;
+    }
+    if (window.location.hash === "#folders") {
+      setView("folders", false);
+      return;
+    }
+    var match = /^#preview=([1-9][0-9]{0,15})$/.exec(window.location.hash);
+    if (match && !quickMode) {
+      setView("search", false);
+      var id = Number(match[1]);
+      if (!Number.isSafeInteger(id)) { return; }
+      window.history.replaceState(null, "",
+        window.location.pathname + window.location.search);
+      try {
+        var result = await api("GET", "/api/preview?chunk=" + encodeURIComponent(String(id)));
+        var preview = result.data;
+        await openPreview({ chunk_id: id, path: preview.path, kind: preview.kind,
+          locator: preview.locator, location: preview.location });
+      } catch (error) { announce(error.message || "The passage could not be opened."); }
+    }
+  }
+
+  function initExtra() {
+    flow = window.SeekrFlows.create({
+      api: async function (method, path, body) { return (await api(method, path, body)).data; },
+      changed: renderExtra,
+    });
+    document.body.classList.toggle("quick-mode", quickMode);
+    show(byId("desktop-settings-form"), Boolean(tauri()));
+    show(byId("folder-browse"), Boolean(tauri()));
+    byId("folder-browse").addEventListener("click", async function () {
+      try {
+        var path = await invoke("pick_folder");
+        if (path) {
+          byId("folder-path").value = path;
+          byId("folder-path").focus();
+        }
+      } catch (error) { setFolderError(error.message || String(error)); }
+    });
+    byId("wizard-folder-form").addEventListener("submit", async function (event) {
+      event.preventDefault();
+      await flow.chooseFolder(byId("wizard-path").value);
+      refreshRoots();
+    });
+    byId("wizard-browse").addEventListener("click", async function () {
+      try {
+        var path = await invoke("pick_folder");
+        if (path) { byId("wizard-path").value = path; }
+      } catch (error) { setText(byId("wizard-error"), error.message || String(error)); }
+    });
+    byId("wizard-another-folder").addEventListener("click", async function () {
+      if (!window.confirm("Remove this setup folder from seekr and choose another? Your original files will not change.")) { return; }
+      if (await flow.resetFolder()) {
+        byId("wizard-path").value = "";
+        byId("wizard-path").focus();
+        refreshRoots();
+      }
+    });
+    var index = async function () {
+      await flow.index();
+      refreshAll();
+      loadDesktopSettings();
+    };
+    byId("wizard-index").addEventListener("click", index);
+    byId("wizard-retry").addEventListener("click", index);
+    byId("wizard-finish").addEventListener("click", async function () {
+      try {
+        if (tauri() && desktopSettings && !desktopSettings.update_prompted) {
+          var updated = Object.assign({}, desktopSettings, {
+            update_prompted: true, update_check: byId("wizard-update-check").checked,
+          });
+          await invoke("set_desktop_settings", { settings: updated });
+          desktopSettings = updated;
+        }
+        wizardActive = false;
+        state.firstRunDismissed = true;
+        renderAll();
+        var modules = flow.state.scan ? Object.keys(flow.state.scan.modules) : [];
+        byId("query").value = modules[0] ? displayModule(modules[0]) : "";
+        byId("query").focus();
+      } catch (error) { setText(byId("wizard-error"), error.message || String(error)); }
+    });
+    byId("settings-folders").addEventListener("click", function () { setView("folders", true); });
+    byId("settings-reload").addEventListener("click", loadSearchSettings);
+    byId("settings-form").addEventListener("submit", async function (event) {
+      event.preventDefault();
+      var saved = await flow.saveSettings({
+        week_pattern: byId("settings-week-pattern").value,
+        poll_interval_seconds: Number(byId("settings-poll-interval").value),
+        course_structure: byId("settings-course-labels").checked,
+      });
+      byId("settings-feedback").textContent = saved ? "Search settings saved." : "";
+      if (saved) { refreshAll(); }
+    });
+    byId("desktop-settings-form").addEventListener("submit", async function (event) {
+      event.preventDefault();
+      try {
+        if (!desktopSettings) { throw new Error("Reload desktop settings first."); }
+        var updated = Object.assign({}, desktopSettings, {
+          shortcut: byId("settings-shortcut").value,
+          start_at_login: byId("settings-start-at-login").checked,
+          update_check: byId("settings-update-check").checked,
+          update_prompted: true,
+        });
+        await invoke("set_desktop_settings", { settings: updated });
+        desktopSettings = updated;
+        byId("settings-feedback").textContent = "Desktop settings saved.";
+        setText(byId("settings-shortcut-error"), "");
+      } catch (error) { byId("settings-feedback").textContent = error.message || String(error); }
+    });
+    byId("settings-check-updates").addEventListener("click", async function () {
+      try {
+        var version = await invoke("check_updates_now");
+        byId("settings-feedback").textContent = version ?
+          "seekr " + version + " is available. Choose Install signed update to confirm installation." :
+          "You are using the latest available version.";
+        show(byId("settings-install-update"), Boolean(version));
+      } catch (error) { byId("settings-feedback").textContent = error.message || String(error); }
+    });
+    byId("settings-install-update").addEventListener("click", async function () {
+      try { await invoke("install_update"); }
+      catch (error) { byId("settings-feedback").textContent = error.message || String(error); }
+    });
+    byId("rebuild-index").addEventListener("click", async function () {
+      if (!window.confirm("Rebuild the entire search index? Your original files will not change.")) { return; }
+      try {
+        var result = await api("POST", "/api/reindex", {});
+        startPolling(result.data.job_id, "index");
+      } catch (error) { byId("settings-feedback").textContent = error.message || "Rebuild failed."; }
+    });
+    byId("copy-diagnostics").addEventListener("click", async function () {
+      // Whitelist non-sensitive status fields; never serialize the session.
+      var status = state.status || {};
+      var diagnostic = JSON.stringify({
+        app_version: desktopVersion, service: status.service, index_state: status.index && status.index.state,
+        model_state: status.model && status.model.state, activity: status.activity,
+      }, null, 2);
+      var field = byId("settings-diagnostics");
+      field.value = diagnostic;
+      try { await navigator.clipboard.writeText(diagnostic); byId("settings-feedback").textContent = "Diagnostics copied."; }
+      catch (_) { field.focus(); field.select(); byId("settings-feedback").textContent = "Select and copy the diagnostics below."; }
+    });
+    window.addEventListener("hashchange", handleHash);
+    if (quickMode) {
+      byId("search-heading").textContent = "Quick search";
+      byId("query-hint").textContent = "↑/↓ selects · Enter previews in seekr · Ctrl/⌘+Enter opens the file · Esc closes";
+      byId("filter-k").value = "8";
+      byId("filter-per-file").value = "1";
+      byId("query").addEventListener("input", function () {
+        window.clearTimeout(quickTimer);
+        // Invalidate any reply for the previous text immediately, not only
+        // after the debounce. Enter must never select a stale topic's result.
+        state.searchSeq += 1;
+        state.searchShown = false;
+        state.searchError = null;
+        state.lastHits = [];
+        state.lastSpread = [];
+        state.visibleHits = [];
+        state.activeHitIndex = -1;
+        clearHits();
+        clear(byId("results-state"));
+        quickTimer = window.setTimeout(runSearch, 150);
+      });
+      window.addEventListener("focus", function () { byId("query").focus(); });
+      window.addEventListener("blur", function () {
+        if (tauri()) { invoke("hide_quick").catch(function () {}); }
+      });
+      byId("query").focus();
+    }
+  }
+
   // ---------------------------------------------------------------- views
 
   function setView(name, moveFocus) {
     state.view = name;
-    ["search", "folders"].forEach(function (v) {
+    ["search", "folders", "settings"].forEach(function (v) {
       var tab = byId("tab-" + v);
       var view = byId("view-" + v);
       var active = v === name;
@@ -2745,11 +3044,19 @@
       }
     });
     if (moveFocus) {
-      var heading = byId(name === "search" ? "search-heading" : "folders-heading");
+      if (window.history) {
+        window.history.replaceState(null, "", window.location.pathname +
+          (name === "search" ? "" : "#" + name));
+      }
+      var heading = byId(name + "-heading");
       heading.focus();
     }
     if (name === "folders" && !state.roots && state.connected) {
       refreshRoots();
+    }
+    if (name === "settings" && state.connected) {
+      loadSearchSettings();
+      loadDesktopSettings();
     }
   }
 
@@ -2782,6 +3089,7 @@
     renderJob();
     renderFolders();
     renderResultsState();
+    renderExtra();
   }
 
   function refreshAll() {
@@ -2820,6 +3128,20 @@
 
   function handleKeyDown(event) {
     var target = event.target;
+    if (quickMode && event.key === "Escape") {
+      event.preventDefault();
+      if (tauri()) { invoke("hide_quick").catch(function () {}); }
+      else { byId("query").blur(); }
+      return;
+    }
+    if (quickMode && event.key === "Enter" && state.visibleHits.length &&
+        !isArrowBlockedTarget(target)) {
+      event.preventDefault();
+      var index = state.activeHitIndex < 0 ? 0 : state.activeHitIndex;
+      if (event.ctrlKey || event.metaKey) { openChunk(state.visibleHits[index].chunk_id); }
+      else { selectAndPreviewHit(index); }
+      return;
+    }
     if (event.key === "Escape" && state.previewOpen) {
       event.preventDefault();
       closePreview(true);
@@ -2881,6 +3203,7 @@
   // ---------------------------------------------------------------- wiring
 
   function init() {
+    initExtra();
     byId("search-form").addEventListener("submit", function (event) {
       event.preventDefault();
       runSearch();
@@ -2990,7 +3313,13 @@
 
     renderFilterCount();
     renderAll();
-    connect(false);
+    connect(false).then(async function () {
+      await loadDesktopSettings();
+      if (tauri() && state.connected && state.status) {
+        try { await invoke("desktop_ready"); }
+        catch (_) { markDisconnected("The desktop connection is unavailable. Reopen seekr to try again."); }
+      }
+    });
   }
 
   if (document.readyState === "loading") {

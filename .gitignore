@@ -18,6 +18,11 @@ htmlcov/
 build/
 dist/
 *.egg-info/
+desktop/core/target/
+desktop/src-tauri/target/
+desktop/src-tauri/gen/
+desktop/src-tauri/icons/
+.taste-skill/
 
 # Local databases
 *.db

@@ -171,7 +171,7 @@ class Watcher:
             self._polling_observer = polling_observer
             self._handler = handler
 
-    def set_roots(self, roots: Sequence[Path]) -> None:
+    def set_roots(self, roots: Sequence[Path], *, poll_interval: float | None = None) -> None:
         """Replace the watched roots, rescheduling a running watcher at once.
 
         Pending events that fall outside the new roots are dropped.  Both
@@ -180,6 +180,8 @@ class Watcher:
         """
         with self._observer_lock:
             with self._condition:
+                if poll_interval is not None:
+                    self._poll_interval = max(1.0, float(poll_interval))
                 self._configure_roots(roots)
                 for key, pending in list(self._pending.items()):
                     if self._inside_roots(pending.src) is None and (

@@ -11,6 +11,10 @@ Private, offline hybrid keyword and semantic search for your notes, PDFs, Word d
 
 ## Quickstart
 
+Desktop development is underway, but installers are not released yet. See
+[desktop build/acceptance notes](https://github.com/Swarsin/seekr/blob/main/desktop/README.md); the CLI/web quickstart below
+remains the supported installation path.
+
 Requires Python 3.11+ on Linux, Windows, or macOS with SQLite loadable extension support (on macOS use Homebrew or a uv-managed Python; see [Install on Windows and macOS](https://github.com/Swarsin/seekr/blob/main/docs/install-windows-macos.md)). Note that the PyPI distribution name is `seekr-search`, while the command, Python import name, and config/data directories stay `seekr`.
 
 ```bash

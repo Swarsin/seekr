@@ -3,6 +3,88 @@
 This document is the contract for the local Seekr web interface. Any change to
 the contract must update this file and `src/seekr/web_contract.py` together.
 
+## Desktop support (development, package version remains 0.3.0)
+
+These additions preserve the existing Host/Origin/fetch-metadata, token, CSP,
+no-CORS and error-envelope rules. All API routes below require the token;
+`/quick` requires browser-origin proof, just like `/`.
+
+| Route | Method | Request | Response |
+| --- | --- | --- | --- |
+| `/quick` | GET | — | Same HTML bytes, MIME and security headers as `/` |
+| `/api/watch/pause` | POST | `{}` | `{"paused": true}` |
+| `/api/watch/resume` | POST | `{}` | `{"paused": false}` |
+| `/api/setup/suggestions` | GET | — | `{"documents": "<existing OS Documents directory>" \| null}` |
+| `/api/setup/scan` | POST | `{}` | `{"files": N, "files_by_kind": {"markdown": N}, "modules": {"module": [1, 2]}}` |
+| `/api/config` | GET | — | `{"revision", "week_pattern", "course_structure", "poll_interval_seconds"}` |
+| `/api/config` | POST | `{"revision": "...", <subset of the three settings>}` | Updated settings and revision |
+
+Watch controls require the unified service (plain WebService without a watcher
+returns `400 invalid_request`). `activity.watch_paused` records the user's
+pause intent, not a temporary internal reindex pause. Nested internal pauses,
+reindex failure and an explicit resume during a reindex cannot undo that intent.
+Pause buffers future watcher events; an action already admitted may finish.
+It does not cancel an explicit index job.
+
+Setup scan reuses the CLI's model-free filesystem scan. It writes no index,
+loads no model, and holds the index lane (`409 busy` on contention). Counts
+describe the scan snapshot, not an immutable indexing denominator. Unreadable
+files/directories are omitted just as in CLI setup; indexing reports errors
+separately. It returns detected labels before any embedding is performed.
+
+Settings writes accept only `week_pattern` (valid capture-group regex),
+`course_structure` (strict bool), and `poll_interval_seconds` (strict integer
+>= 1). Unknown/invalid values are `400 invalid_request` (invalid values include
+the field name). Revision mismatch or an external edit before replace is
+`409 stale_config`; ambiguous/unsupported TOML and symlinks are
+`409 config_invalid`; persistence failures are `500 config_write_failed`.
+Unedited bytes and comments are preserved. Settings writes hold the engine
+lane and apply watcher configuration before releasing it. GET is read-only.
+Reindex remains operation `"index"`; there is no new `"reindex"` operation.
+
+Index jobs optionally include `progress`:
+`{"phase": "loading|preparing|finished", "files_processed": N,
+"current_file": "<basename>" | null, "total": null}`.
+This counts actual Indexer `on_file` callbacks (files prepared/checked, not
+committed). Batched embedding and commit may still be running after a callback.
+No estimated percentage is presented as fact. Only terminal job state/report
+confirms indexing completion. Other jobs may omit `progress`.
+
+The backend protocol additionally provides `set_watch_paused(bool) -> dict`,
+`setup_suggestions() -> dict`, `scan_roots() -> dict`, `settings() -> dict`,
+and `set_settings(values: dict, revision: str) -> dict`. `/quick` is added to
+the exact asset allowlist. `/flows.js` is also allowlisted with JavaScript MIME;
+it contains dependency-injected setup/settings state transitions, no tokens.
+These are additive revisions to the lists below.
+
+### Native webview bootstrap and IPC
+
+The desktop shell does not relax any HTTP authentication or browser-origin
+checks. The page uses the custom Tauri `get_service_session` command in the app
+instead of HTTP `/api/session`; normal browsers keep the existing bootstrap.
+That command returns only the current handshake token into the existing
+in-memory `session` closure. It is declared in the Tauri app command manifest,
+granted only to the current main/quick window labels at the exact service
+origin, and also checks the caller's current URL and generation in Rust.
+The token is never put in URLs, HTML, logs, flow-controller state, storage or
+Copy diagnostics.
+
+Other application commands are similarly origin checked. Main-window-only
+commands cover native folder selection, desktop settings and opt-in signed
+updates. Quick-window-only commands cover hiding quick search and showing a
+server-indexed chunk in the main window. No frontend filesystem, shell,
+arbitrary HTTP, shortcut-registration or updater-plugin permission is granted.
+The packaged startup window can retrieve only safe status/diagnostics.
+
+On service restart the shell destroys both previous webviews and creates
+generation-specific window labels and exact-origin capabilities. Old grants
+cannot apply to new labels, and command guards reject stale generations.
+The service CSP is unchanged; Tauri's built-in postMessage fallback handles
+IPC when its custom-protocol fetch is blocked by CSP. Static navigation still
+requires browser-origin proof. WKWebView/WebView2 headers and fallback behavior
+must be verified natively; absence of that evidence is not grounds to loosen
+the service's checks.
+
 The service is a single-user, loopback-only tool served at
 `http://127.0.0.1:<actual-bound-port>`. It is not a public server, a multi-user
 authentication boundary, or a defence against malware already running as the
@@ -804,7 +886,8 @@ Referrer-Policy: no-referrer
   routes accept only server-indexed positive integer chunk IDs (`/api/preview`,
   `/api/preview/page`, `/api/open`), and `/api/open` executes only the
   allowlisted argv produced by `seekr.opener.open_command` without a shell. The
-  asset allowlist is exact: `/`, `/index.html`, `/styles.css`, `/app.js`; missing
+  asset allowlist is exact: `/`, `/index.html`, `/quick`, `/styles.css`,
+  `/app.js`, `/flows.js`; missing
   assets are `404`.
 
 ## Backend protocol and DTOs
@@ -843,18 +926,20 @@ DTOs are frozen dataclasses with `to_dict()` methods:
   `highlights` is `tuple[tuple[int, int], ...]` and serializes to `number[][]`
   of `[start, end]` offsets; `location` is the human-readable display location
   (Windows drive path when on WSL and mounted from a drive letter, otherwise
-  POSIX path) and `posix_location` always uses the POSIX path; no `explain`
-  field, and `to_dict()` must not emit `explain`.
+  POSIX path) and `posix_location` always uses the POSIX path. Optional
+  `explain` is emitted only when requested (see non-browser clients below).
 - `CourseModuleDTO(name, display, weeks=(), files=0)` and
   `CourseView(modules=())` serialize to
   `{"modules": [{"name": str, "display": str, "weeks": int[], "files": int}]}`.
 - `PreviewView(chunk, kind, path, locator, location, text, page_image=False)`
   serializes to `{"chunk", "kind", "path", "locator", "location", "text", "page_image"}`.
 - `SearchRequest(query, mode="hybrid", k=10, per_file=2, path=None, kind=None,
-  since=None, module=None, week=None, spread=False)`. `to_query_kwargs()` maps
+  since=None, module=None, week=None, spread=False, rerank=False, explain=False)`.
+  `to_query_kwargs()` maps
   wire field `path` to `get_hits(path_prefix=...)` and returns exactly `query`,
   `mode`, `k`, `per_file`, `path_prefix`, `kind`, `since`, `module`, and `week`.
-  The caller chooses `use_daemon` and the read-only keyword path.
+  The caller chooses `use_daemon` and the read-only keyword path, and passes
+  `rerank` and `explain` explicitly from the request fields.
 - `SearchResult(hits: tuple[HitDTO, ...], took_ms: float, spread: tuple[dict[str, object], ...] | None = None)`
   serializes to `{"hits": [...], "took_ms": number}`, including `"spread": [...]`
   only when `spread` is not `None`.

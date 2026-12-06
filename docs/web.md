@@ -4,6 +4,27 @@ Seekr’s local web interface lets you add or remove folders, download the local
 
 **Words used here.** The **index** is Seekr’s local SQLite database of extracted text, passages, and vectors. The **embedding model** is a local model that turns text into vectors for meaning search; the default is `BAAI/bge-small-en-v1.5`. **Hybrid** search combines exact-word and meaning-based matches. The **service** (`seekr service start`) is a background process that serves this web interface, keeps the model warm, and keeps the index current. `seekr web` starts it for you.
 
+## Setup, Settings and desktop quick search (development)
+
+An empty profile opens a three-step course wizard: choose a folder, inspect a
+model-free scan, then index and start searching. File-processing progress is
+real but not an exact percentage: batched embedding/saving can still be running.
+Partial indexing is reported explicitly. The browser still offers the explicit
+model-download panel when needed; the desktop app uses its bundled model and
+never starts a download from the wizard.
+
+**Settings** edits week patterns, course labels and network-drive polling
+intervals without replacing the rest of your TOML config. If another client
+changes config, reload settings before retrying. **Folders** retains the
+existing add/remove flow; **Rebuild index** asks for confirmation.
+Copy diagnostics excludes document text, tokens and raw service output.
+
+In the desktop app, Settings also controls the global shortcut, start at login
+and strictly opt-in signed updates. Quick search uses the same UI/search API at
+`/quick`, with up to eight results, keyboard selection and main-window preview.
+Browser use does not require Tauri. See [desktop development installation](install-desktop.md)
+for the outstanding native acceptance gates; these features are not a 1.0 release.
+
 ## Start and stop
 
 From a terminal where Seekr is installed, run:

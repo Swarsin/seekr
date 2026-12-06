@@ -165,6 +165,99 @@ def test_initial_sync_indexes_configured_roots(env, request) -> None:
     assert _wait_for(lambda: _documents(svc) == 1)
 
 
+def test_user_watch_pause_survives_internal_and_nested_pause(env, request) -> None:
+    svc = _service(request)
+    svc.start()
+    _wait_idle(svc)
+    assert svc.backend.set_watch_paused(True) == {"paused": True}
+    with svc.paused():
+        with svc.paused(lane_held=True):
+            svc.backend.set_watch_paused(False)
+            assert svc._watcher._paused
+            assert svc._watch_store is None
+        assert svc._watcher._paused
+        assert svc._watch_store is None
+        svc.backend.set_watch_paused(True)
+    assert svc.backend.status().activity["watch_paused"] is True
+    assert svc._watcher._paused
+    svc.backend.set_watch_paused(False)
+    assert not svc._watcher._paused
+
+
+def test_settings_and_scan_are_real_and_apply_without_restart(env, request) -> None:
+    svc = _service(request)
+    svc.start()
+    _wait_idle(svc)
+    settings = svc.backend.settings()
+    result = svc.backend.set_settings(
+        {"course_structure": False, "poll_interval_seconds": 3}, settings["revision"]
+    )
+    assert result["revision"] != settings["revision"]
+    assert svc._watcher._poll_interval == 3
+    assert svc._cfg.course_structure is False
+    scan = svc.backend.scan_roots()
+    assert scan == {"files": 1, "files_by_kind": {"markdown": 1}, "modules": {}}
+
+
+def test_index_progress_uses_actual_file_callbacks(env, request, monkeypatch) -> None:
+    svc = _service(request)
+    svc.start()
+    _wait_idle(svc)
+    entered, release = threading.Event(), threading.Event()
+    from seekr.indexer import Indexer
+
+    original = Indexer.sync
+
+    def sync(indexer, roots, *, on_file=None):
+        def completed(path):
+            on_file(path)
+            entered.set()
+            assert release.wait(5)
+        return original(indexer, roots, on_file=completed)
+
+    monkeypatch.setattr(Indexer, "sync", sync)
+    job_id = svc.backend.start_index()
+    try:
+        assert entered.wait(5)
+        progress = svc.backend.job(job_id).to_dict()["progress"]
+        assert progress == {
+            "phase": "preparing", "files_processed": 1, "current_file": "a.md", "total": None,
+        }
+    finally:
+        release.set()
+    _wait_idle(svc)
+    job = svc.backend.job(job_id).to_dict()
+    assert job["state"] == "succeeded"
+    assert job["progress"]["phase"] == "finished"
+
+
+def test_bundled_model_is_checked_on_an_empty_profile(env, request) -> None:
+    config = env / "config.toml"
+    config.write_text(
+        'embed_model = "fake"\nroots = []\n'
+        f"db_path = {json.dumps(str(env / 'empty.db'))}\n", encoding="utf-8"
+    )
+    svc = _service(request, model_dir=env / "bundled-model")
+    svc.start()
+    _wait_idle(svc)
+    assert svc.backend.status().model["state"] == "ready"
+    assert not (env / "empty.db").exists()
+
+
+def test_bundle_refuses_to_mislabel_vectors_for_another_configured_model(env, request) -> None:
+    from seekr.offline import ModelUnavailableError
+
+    model = env / "model"
+    model.mkdir()
+    (model / "seekr-model.json").write_text(json.dumps({
+        "format": 1, "model": "BAAI/bge-small-en-v1.5", "backend": "onnx",
+    }))
+    svc = _service(request, model_dir=model)
+    with pytest.raises(ModelUnavailableError, match="does not match"):
+        svc.start()
+    assert read_service_info(paths.service_file()) is None
+
+
 def test_handshake_line(env, request, capsys) -> None:
     svc = _service(request, handshake_stdout=True)
     port = svc.start()
@@ -823,7 +916,7 @@ def test_watcher_roots_failure_is_logged_with_the_error(
     extra = env / "extra"
     extra.mkdir()
 
-    def broken(_roots) -> None:
+    def broken(_roots, **_kwargs) -> None:
         raise OSError("inotify watch limit reached")
 
     svc._watcher.set_roots = broken

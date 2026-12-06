@@ -57,6 +57,9 @@ REQUIRED_IDS = (
     "posix-toggle",
     "first-run-panel",
     "download-model-button",
+    "wizard", "wizard-step-1", "wizard-step-2", "wizard-step-3",
+    "settings", "settings-shortcut", "settings-start-at-login",
+    "settings-update-check", "rebuild-index", "copy-diagnostics",
 )
 
 
@@ -154,7 +157,10 @@ class WebAssetsStaticTests(unittest.TestCase):
             "eval(",
             "new Function",
         )
-        for filename, content in (("index.html", html_text), ("app.js", js_text)):
+        flows = (ASSETS / "flows.js").read_text(encoding="utf-8")
+        for filename, content in (
+            ("index.html", html_text), ("app.js", js_text), ("flows.js", flows),
+        ):
             for sink in sinks:
                 self.assertNotIn(sink, content, f"forbidden sink {sink!r} found in {filename}")
 

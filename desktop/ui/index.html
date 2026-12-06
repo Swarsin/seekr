@@ -1,0 +1,21 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>seekr</title>
+  <link rel="icon" href="data:,">
+  <link rel="stylesheet" href="startup.css">
+  <script src="startup.js" defer></script>
+</head>
+<body>
+  <main>
+    <h1 id="heading">Starting seekr…</h1>
+    <p id="message" role="status" aria-live="polite">Opening the local search service.</p>
+    <p id="help" hidden>Reopen seekr to try again. If this keeps happening, copy the diagnostics below.</p>
+    <label for="diagnostics">Diagnostics (no document contents or tokens)</label>
+    <textarea id="diagnostics" rows="6" readonly></textarea>
+    <button id="copy" type="button">Copy diagnostics</button>
+  </main>
+</body>
+</html>

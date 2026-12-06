@@ -131,6 +131,41 @@ def json_headers(token: str, **extra: str) -> dict[str, str]:
     return headers
 
 
+@pytest.mark.parametrize("path,method,body", [
+    ("/api/setup/suggestions", "GET", None),
+    ("/api/config", "GET", None),
+    ("/api/config", "POST", b'{"revision":"fixture","course_structure":false}'),
+    ("/api/watch/pause", "POST", b"{}"),
+    ("/api/watch/resume", "POST", b"{}"),
+    ("/api/setup/scan", "POST", b"{}"),
+])
+def test_desktop_routes_keep_auth_and_method_contract(path, method, body):
+    backend = FakeWebBackend()
+    with running_server(backend) as (server, _):
+        assert request(server, method, path, body=body).status == 403
+        assert not backend.calls
+        token = fetch_token(server)
+        response = request(server, method, path, headers=json_headers(token), body=body)
+        assert response.status == 200
+        assert not response.header("access-control-allow-origin")
+        assert response.one_header("cache-control") == "no-store"
+        assert request(server, "OPTIONS", path).status == 405
+        assert request(server, "DELETE", path, headers=json_headers(token)).status == 405
+
+
+def test_quick_is_same_document_with_same_security():
+    with running_server(FakeWebBackend()) as (server, _):
+        headers = {"Origin": server.url}
+        main = request(server, "GET", "/", headers=headers)
+        quick = request(server, "GET", "/quick", headers=headers)
+        assert quick.status == 200
+        assert quick.body == main.body
+        assert quick.one_header("content-security-policy") == main.one_header(
+            "content-security-policy"
+        )
+        assert request(server, "GET", "/quick").status == 403
+
+
 def raw_exchange(
     server: Any,
     lines: list[str],

@@ -84,14 +84,16 @@ MODEL_STATES: tuple[str, ...] = ("unchecked", "loading", "ready", "unavailable")
 JOB_OPERATIONS: tuple[str, ...] = ("model_check", "index", "download")
 JOB_STATES: tuple[str, ...] = ("running", "succeeded", "partial", "failed")
 LANES: tuple[str, ...] = ("idle", "search", "model_check", "index", "download")
-ASSET_ALLOWLIST: tuple[str, ...] = ("/", "/index.html", "/styles.css", "/app.js")
+ASSET_ALLOWLIST: tuple[str, ...] = ("/", "/index.html", "/quick", "/styles.css", "/app.js", "/flows.js")
 
 #: Exact MIME types for the packaged asset allowlist.
 ASSET_MIME_TYPES: dict[str, str] = {
     "/": "text/html; charset=utf-8",
     "/index.html": "text/html; charset=utf-8",
+    "/quick": "text/html; charset=utf-8",
     "/styles.css": "text/css; charset=utf-8",
     "/app.js": "text/javascript; charset=utf-8",
+    "/flows.js": "text/javascript; charset=utf-8",
 }
 
 SearchMode = Literal["keyword", "vector", "hybrid"]
@@ -271,6 +273,7 @@ class JobView:
     elapsed_ms: int
     report: dict[str, object] | None = None
     error: str | None = None
+    progress: dict[str, object] | None = None
 
     def __post_init__(self) -> None:
         if self.operation not in JOB_OPERATIONS:
@@ -279,7 +282,7 @@ class JobView:
             raise ValueError(f"unknown job state: {self.state!r}")
 
     def to_dict(self) -> dict[str, object]:
-        return {
+        result = {
             "job_id": self.job_id,
             "operation": self.operation,
             "state": self.state,
@@ -289,6 +292,9 @@ class JobView:
             "report": self.report,
             "error": self.error,
         }
+        if self.progress is not None:
+            result["progress"] = dict(self.progress)
+        return result
 
 
 @dataclass(frozen=True)
@@ -380,6 +386,16 @@ class WebBackend(Protocol):
     Implementations own all Store/model/config work.  No method blocks on HTTP
     parsing and no method takes an extra undocumented argument.
     """
+
+    def set_watch_paused(self, paused: bool) -> dict[str, object]: ...
+
+    def setup_suggestions(self) -> dict[str, object]: ...
+
+    def settings(self) -> dict[str, object]: ...
+
+    def set_settings(self, values: dict[str, object], revision: str) -> dict[str, object]: ...
+
+    def scan_roots(self) -> dict[str, object]: ...
 
     def status(self) -> StatusView:
         """Return a read-only status snapshot; never load a model."""

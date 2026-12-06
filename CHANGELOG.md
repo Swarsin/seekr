@@ -7,6 +7,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- Desktop packaging groundwork: offline PyInstaller one-directory build,
+  explicit bundled BGE pooling resources, isolated frozen index/search/EOF
+  smoke script and a fail-closed artifact size gate.
+- Desktop API support: `/quick`, watcher pause/resume, Documents suggestions,
+  model-free setup scan, revision-safe settings and real file-processing job
+  progress. User watcher pauses survive internal reindex pauses.
+- Development Tauri shell with generation-scoped IPC, service supervision,
+  ownership-aware shutdown, tray actions, shortcuts, native folder selection,
+  settings and opt-in signed-update integration. Native build/runtime
+  acceptance is still pending; this is not a desktop release.
+- Course setup wizard, Settings and keyboard quick-search flows in the existing
+  web UI, with behavioral JavaScript regression tests and dark-mode support.
+
 ## [0.3.0] - 2026-11-24
 
 ### Upgrading from 0.2.0

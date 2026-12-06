@@ -89,8 +89,10 @@ _JSON_SURROGATE_MAX = 0xDFFF
 _ASSET_FILENAMES = {
     "/": "index.html",
     "/index.html": "index.html",
+    "/quick": "index.html",
     "/styles.css": "styles.css",
     "/app.js": "app.js",
+    "/flows.js": "flows.js",
 }
 
 #: Exact request-target -> (packaged filename, frozen MIME type).
@@ -117,6 +119,11 @@ _API_ROUTES: dict[str, tuple[str, frozenset[str]]] = {
     "/api/index": ("index", frozenset({_POST_METHOD})),
     "/api/reindex": ("reindex", frozenset({_POST_METHOD})),
     "/api/setup/download": ("setup_download", frozenset({_POST_METHOD})),
+    "/api/setup/suggestions": ("setup_suggestions", frozenset({_GET_METHOD})),
+    "/api/watch/pause": ("watch_pause", frozenset({_POST_METHOD})),
+    "/api/watch/resume": ("watch_resume", frozenset({_POST_METHOD})),
+    "/api/config": ("config", frozenset({_GET_METHOD, _POST_METHOD})),
+    "/api/setup/scan": ("setup_scan", frozenset({_POST_METHOD})),
 }
 
 
@@ -1077,6 +1084,33 @@ class WebRequestHandler(BaseHTTPRequestHandler):
         if name == "status":
             self._send_json(200, backend.status().to_dict())
             return route_label, 200
+        if name == "setup_suggestions":
+            self._send_json(200, backend.setup_suggestions())
+            return route_label, 200
+        if name == "config":
+            if self.command == _GET_METHOD:
+                result = backend.settings()
+            else:
+                assert body is not None
+                _reject_unknown_fields(
+                    body, {"revision", "week_pattern", "course_structure", "poll_interval_seconds"}
+                )
+                revision = _require_string(body, "revision")
+                result = backend.set_settings(
+                    {key: value for key, value in body.items() if key != "revision"}, revision
+                )
+            self._send_json(200, result)
+            return route_label, 200
+        if name == "setup_scan":
+            assert body is not None
+            _validate_empty_body(body)
+            self._send_json(200, backend.scan_roots())
+            return route_label, 200
+        if name in ("watch_pause", "watch_resume"):
+            assert body is not None
+            _validate_empty_body(body)
+            self._send_json(200, backend.set_watch_paused(name == "watch_pause"))
+            return route_label, 200
         if name == "roots":
             if self.command == _GET_METHOD:
                 self._send_json(200, backend.roots().to_dict())
@@ -1181,6 +1215,11 @@ def _route_label(name: str) -> str:
         "index": "/api/index",
         "reindex": "/api/reindex",
         "setup_download": "/api/setup/download",
+        "setup_suggestions": "/api/setup/suggestions",
+        "watch_pause": "/api/watch/pause",
+        "watch_resume": "/api/watch/resume",
+        "config": "/api/config",
+        "setup_scan": "/api/setup/scan",
         "job": "/api/jobs/{job_id}",
     }.get(name, "unknown")
 

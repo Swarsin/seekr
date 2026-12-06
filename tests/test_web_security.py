@@ -1101,8 +1101,10 @@ def test_asset_traversal_and_encoded_paths_are_not_served() -> None:
             assert b"def " not in response.body  # no source, no directory listing
             assert b"Directory listing" not in response.body
 
-        # the frozen allowlist is unchanged and everything real is still served
-        assert ASSET_ALLOWLIST == ("/", "/index.html", "/styles.css", "/app.js")
+        # The only new allowlisted path is the exact /quick document alias.
+        assert ASSET_ALLOWLIST == (
+            "/", "/index.html", "/quick", "/styles.css", "/app.js", "/flows.js",
+        )
         for route, mime in ASSET_MIME_TYPES.items():
             response = _request(server, "GET", route, headers={"Origin": server.url})
             assert response.status == 200, route
@@ -1112,7 +1114,7 @@ def test_asset_traversal_and_encoded_paths_are_not_served() -> None:
 def test_assets_are_served_from_package_resources_with_exact_mime_types() -> None:
     with _running(FakeWebBackend()) as server:
         for route, expected in ASSET_MIME_TYPES.items():
-            name = "index.html" if route == "/" else route.lstrip("/")
+            name = "index.html" if route in ("/", "/quick") else route.lstrip("/")
             resource = importlib.resources.files("seekr") / "web_assets" / name
             body = resource.read_bytes()
             response = _request(server, "GET", route, headers={"Origin": server.url})

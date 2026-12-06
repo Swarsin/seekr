@@ -43,6 +43,9 @@ def data_dir(*, platform: str = sys.platform) -> Path:
 
 def state_dir(*, platform: str = sys.platform) -> Path:
     """Return the directory for runtime state such as the service file."""
+    override = os.environ.get("SEEKR_STATE_DIR")
+    if override:
+        return Path(override).expanduser().resolve()
     return Path(_dirs(platform).user_state_dir)
 
 
