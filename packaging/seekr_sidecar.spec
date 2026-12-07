@@ -10,9 +10,16 @@ root = Path(SPECPATH).parent
 # - pymupdf.layout: PyMuPDF's optional ML layout/table models (~52 MB of ONNX
 #   files). seekr only calls page.get_text("text") and page.get_pixmap().
 # PIL stays: python-pptx imports it unconditionally (pptx/parts/image.py).
-EXCLUDED_MODULES = ["torch", "sentence_transformers", "transformers", "pytest",
-                    "hf_xet", "pymupdf.layout"]
-EXCLUDED_PATHS = ("pymupdf/layout/", "hf_xet/")
+EXCLUDED_MODULES = [
+    "torch", "sentence_transformers", "transformers", "pytest", "hypothesis",
+    "hf_xet", "pymupdf.layout", "onnxruntime.transformers", "onnxruntime.quantization",
+    "onnxruntime.tools", "onnxruntime.backend", "onnxruntime.datasets",
+]
+EXCLUDED_PATHS = (
+    "pymupdf/layout/", "hf_xet/", "pymupdf/mupdf-devel/", "hypothesis/",
+    "onnxruntime/transformers/", "onnxruntime/quantization/", "onnxruntime/tools/",
+    "onnxruntime/backend/", "onnxruntime/datasets/",
+)
 
 
 def excluded(destination):
@@ -34,7 +41,7 @@ hiddenimports = [name for name in hiddenimports
                  if not any(name == m or name.startswith(m + ".") for m in EXCLUDED_MODULES)]
 a = Analysis([str(root / "packaging/sidecar_entry.py")], pathex=[str(root / "src")], binaries=binaries,
              datas=datas, hiddenimports=hiddenimports, excludes=EXCLUDED_MODULES)
-# collect_all() adds every pymupdf data file explicitly, so drop excluded
+# collect_all() adds package data and binaries explicitly, so drop excluded
 # destinations from the analysed TOCs too.
 a.datas = [entry for entry in a.datas if not excluded(entry[0])]
 a.binaries = [entry for entry in a.binaries if not excluded(entry[0])]
