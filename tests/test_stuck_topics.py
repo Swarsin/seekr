@@ -2,11 +2,13 @@
 
 import json
 import os
+import sqlite3
 from datetime import datetime
 from pathlib import Path
 
 import pytest
 
+from seekr.web_contract import ApiError
 from test_web_server import fetch_token, json_headers, request, running_server
 from test_web_service import _root, _service, _wait_job, _write_config, _write_docs
 
@@ -129,3 +131,34 @@ def test_duplicate_uses_original_query_for_live_spread(app):
     pin = call("POST", {"query": "Straße"}).json()["pin"]
     assert pin["spread"]
     assert call("POST", {"query": "STRASSE"}).json() == {"created": False, "pin": pin}
+
+
+@pytest.mark.parametrize(
+    "failure",
+    [
+        ApiError(409, "busy", "index is locked"),
+        ApiError(409, "incompatible_index", "schema changed"),
+        ApiError(503, "index_unavailable", "index is unavailable"),
+        FileNotFoundError("index was removed"),
+        PermissionError("index cannot be read"),
+        sqlite3.DatabaseError("file is not a database"),
+    ],
+)
+def test_index_failure_preserves_pin_and_returns_empty_spread(app, monkeypatch, failure):
+    call, path, _, service = app
+    saved_at_lookup = []
+
+    def unavailable(request):
+        saved = json.loads(path.read_text()) if path.exists() else []
+        saved_at_lookup.append(any(pin["query"] == request.query for pin in saved))
+        raise failure
+
+    monkeypatch.setattr(service, "search", unavailable)
+    created = call("POST", {"query": "entropy"})
+    assert created.status == 201
+    pin = created.json()["pin"]
+    assert pin["query"] == "entropy" and pin["spread"] == []
+    listed = call()
+    assert listed.status == 200
+    assert listed.json() == {"pins": [pin]}
+    assert saved_at_lookup == [True, True]

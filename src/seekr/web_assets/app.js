@@ -1729,6 +1729,7 @@
   // so abort it and start over instead of queueing behind a stale request.
   // options.k: a one-off result count that leaves the visible filter alone.
   async function runSearch(options) {
+    setText(byId("pin-feedback"), "");
     var opts = options || {};
     if (quickMode && quickTimer) {
       window.clearTimeout(quickTimer);
@@ -2250,6 +2251,11 @@
 
   function renderPins(pins) {
     var list = byId("pin-list");
+    var active = document.activeElement;
+    var activeRow = active && active.closest("li");
+    var activeIndex = Array.prototype.indexOf.call(list.children, activeRow);
+    var activeQuery = activeIndex >= 0 ? activeRow.querySelector(".pin-query").textContent : null;
+    var focusTarget;
     clear(list);
     pins.forEach(function (pin) {
       var row = el("li");
@@ -2267,10 +2273,18 @@
       var remove = button("Remove", "button-quiet", function () { return changePin("DELETE", pin.query); });
       remove.setAttribute("aria-label", "Remove " + pin.query);
       append(list, append(row, remove));
+      if (pin.query === activeQuery) {
+        focusTarget = active.classList.contains("pin-query") ? queryButton : remove;
+      }
     });
     var panel = byId("pinned-topics");
     if (!pins.length) { panel.open = false; }
     show(panel, pins.length > 0);
+    if (activeIndex >= 0) {
+      var remaining = list.querySelectorAll(".pin-query");
+      var next = remaining[Math.min(activeIndex, remaining.length - 1)];
+      (focusTarget || next || byId("pin-topic")).focus();
+    }
   }
 
   async function refreshPins() {
@@ -3393,6 +3407,9 @@
     });
     document.body.classList.toggle("quick-mode", quickMode);
     if (!quickMode) {
+      byId("query").addEventListener("input", function () {
+        setText(byId("pin-feedback"), "");
+      });
       byId("pin-topic").addEventListener("click", function () {
         var query = byId("query").value.trim();
         if (!query || Array.from(query).length > 200) {

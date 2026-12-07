@@ -1109,19 +1109,23 @@ class WebService:
         return snapshot
 
     def _pin_spread(self, query: str) -> list[dict[str, object]]:
-        result = self.search(SearchRequest(query, mode="keyword", k=1, spread=True))
+        try:
+            result = self.search(SearchRequest(query, mode="keyword", k=1, spread=True))
+        except ApiError as exc:
+            if exc.code in {"busy", "incompatible_index", "index_unavailable"}:
+                return []
+            raise
+        except (OSError, sqlite3.DatabaseError):
+            return []
         return list(result.spread or ())
 
     def pins(self) -> dict[str, object]:
         return {"pins": [{**pin, "spread": self._pin_spread(pin["query"])} for pin in read_pins()]}
 
     def add_pin(self, query: str) -> dict[str, object]:
-        spread = self._pin_spread(query)
         pin, created = update_pin(query, _now_iso())
         assert pin is not None
-        if pin["query"] != query:
-            spread = self._pin_spread(pin["query"])
-        return {"pin": {**pin, "spread": spread}, "created": created}
+        return {"pin": {**pin, "spread": self._pin_spread(pin["query"])}, "created": created}
 
     def remove_pin(self, query: str) -> bool:
         _, removed = update_pin(query, None)

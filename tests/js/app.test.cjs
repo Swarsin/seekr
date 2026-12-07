@@ -745,3 +745,31 @@ test("expanded pinned topics refresh as indexed weeks change and stop after the 
   await buttonsIn(list).find(node => node.textContent === "Remove").fire("click");
   assert.equal(app.timers.size, 0);
 });
+
+test("removing a focused pin moves focus to the next topic or the pin control", async () => {
+  const pins = ["alpha", "beta", "gamma"].map(query => ({query, spread:[]}));
+  const app = await boot({pins});
+  const list = app.doc.getElementById("pin-list");
+  app.doc.getElementById("pinned-topics").open = true;
+  for (const [query, next] of [["beta", "gamma"], ["gamma", "alpha"], ["alpha", null]]) {
+    const remove = buttonsIn(list).find(b => b.getAttribute("aria-label") === "Remove " + query);
+    remove.focus();
+    await remove.fire("click");
+    const target = next ? buttonsIn(list).find(b => b.textContent === next) : app.doc.getElementById("pin-topic");
+    assert.ok(app.doc.activeElement === target, "focus after removing " + query);
+  }
+});
+
+for (const action of ["editing the query", "submitting a search"]) {
+  test(action + " clears an earlier pin error", async () => {
+    const app = await boot(), query = app.doc.getElementById("query");
+    const feedback = app.doc.getElementById("pin-feedback");
+    await app.doc.getElementById("pin-topic").fire("click");
+    assert.ok(!feedback.hidden && feedback.textContent);
+    query.value = "valid topic";
+    if (action === "editing the query") await query.fire("input");
+    else await searchFor(app, query.value);
+    assert.equal(feedback.textContent, "");
+    assert.ok(feedback.hidden);
+  });
+}
