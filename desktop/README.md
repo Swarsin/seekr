@@ -43,8 +43,10 @@ config directory, not a second app-specific profile.
 
 ## Build prerequisites
 
-The current plugin APIs require Rust **1.90+**, the Tauri v2 CLI and the host's
-native webview/build dependencies. No Node/frontend framework build is needed.
+The shell requires Rust **1.94+** (the locked `tauri-plugin-dialog` and
+`tauri-plugin-fs` releases need it; `desktop/core` alone builds on 1.90), the
+Tauri v2 CLI and the host's native webview/build dependencies. No
+Node/frontend framework build is needed.
 See `packaging/README.md` for freezing the sidecar first. Then:
 
 Note: `cargo build`/`cargo test` for `src-tauri` resolves the bundle resource
@@ -64,6 +66,7 @@ no release. The macOS Python is uv-managed to retain SQLite extension loading.
 Windows bundles the offline WebView2 installer rather than requiring a runtime
 download. Each installer is gated at 500 MB; <=300 MB is the target.
 
-Cargo lockfiles need to be generated and reviewed with the actual toolchain
-before release builds become reproducible. Rust compilation, native behavior,
-installer measurements, signing and the hallway test remain acceptance gates.
+`desktop/core/Cargo.lock` and `desktop/src-tauri/Cargo.lock` are committed so
+builds resolve the same crates. Update them deliberately (`cargo update`) and
+re-check the minimum Rust version when you do. Native behavior, installer
+measurements, signing and the hallway test remain acceptance gates.
