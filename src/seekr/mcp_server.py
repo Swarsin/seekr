@@ -274,6 +274,15 @@ def _document_tuple(row: tuple[Any, ...]) -> tuple[int, str, str, str | None, in
     )
 
 
+def _expand_current_home(raw: str) -> str:
+    """Expand a leading ``~`` for the current user from env vars without account lookups."""
+    if raw == "~" or raw.startswith(("~/", "~\\")):
+        home = os.environ.get("HOME") or os.environ.get("USERPROFILE")
+        if home:
+            return home.rstrip("/\\") + raw[1:]
+    return raw
+
+
 def _find_document(
     conn: sqlite3.Connection, path: str
 ) -> tuple[int, str, str, str | None, int | None] | None:
@@ -281,17 +290,18 @@ def _find_document(
 
     The database is checked first with the caller's exact string, so a path
     taken from a search hit resolves without touching the filesystem.  Misses
-    fall back to purely lexical variants (expanduser, cwd-anchored normpath,
-    NFC normalisation); the filesystem is never probed, so an untrusted path
-    cannot trigger disk or network (SMB) access.  Letter case is folded only
-    on platforms whose filesystem ignores it, mirroring the store's path rules.
+    fall back to purely lexical variants (env-only home expansion, cwd-anchored
+    normpath, NFC normalisation); neither the filesystem nor account directories
+    are probed, so an untrusted path cannot trigger disk, directory, or SMB
+    access.  Letter case is folded only on platforms whose filesystem ignores
+    it, mirroring the store's path rules.
     """
     raw = str(path)
     row = _document_row(conn, [raw])
     if row is not None:
         return _document_tuple(row)
 
-    expanded = os.path.expanduser(raw)
+    expanded = _expand_current_home(raw)
     absolute = os.path.abspath(expanded)
     variants: list[str] = []
     for value in (expanded, absolute):
