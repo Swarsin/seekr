@@ -2043,7 +2043,7 @@ class ServiceRerankMaterialBypassTests(unittest.TestCase):
             cli_hits = cli_search.get_hits(
                 _QUERY,
                 k=1,
-                mode="keyword",
+                mode="hybrid",
                 rerank=True,
                 material="past-paper",
             )
@@ -2052,7 +2052,7 @@ class ServiceRerankMaterialBypassTests(unittest.TestCase):
             resp = _mcp_tool_call(
                 McpServer(),
                 "search",
-                {"query": _QUERY, "k": 1, "mode": "keyword", "rerank": True, "material": "past-paper"},
+                {"query": _QUERY, "k": 1, "mode": "hybrid", "rerank": True, "material": "past-paper"},
             )
             self.assertFalse(resp["result"]["isError"], resp)
             mcp_payload = json.loads(resp["result"]["content"][0]["text"])
