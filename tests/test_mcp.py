@@ -781,6 +781,32 @@ class McpGetSectionReaderTests(_SectionIndexTestCase):
             )
         self.assertEqual([c["chunk_index"] for c in payload["chunks"]], [1, 2])
 
+    def test_read_section_miss_never_probes_the_filesystem(self) -> None:
+        real_resolve = Path.resolve
+        real_is_file = Path.is_file
+
+        def refusing_resolve(self: Path, *args: Any, **kwargs: Any) -> Path:
+            if self.name == "ghost.md":
+                raise AssertionError("miss path was resolved against the filesystem")
+            return real_resolve(self, *args, **kwargs)
+
+        def refusing_is_file(self: Path, *args: Any, **kwargs: Any) -> bool:
+            if self.name == "ghost.md":
+                raise AssertionError("miss path was probed with is_file")
+            return real_is_file(self, *args, **kwargs)
+
+        ghost = str(self.base / "ml" / "week4" / "ghost.md")
+        with (
+            mock.patch.object(Path, "resolve", refusing_resolve),
+            mock.patch.object(Path, "is_file", refusing_is_file),
+            self.assertRaises(LookupError) as ctx,
+        ):
+            read_section(ghost, locator="p.1", cfg=self.cfg)
+        message = str(ctx.exception)
+        self.assertIn("is not indexed", message)
+        self.assertIn("seekr index", message)
+        self.assertIn("search", message)
+
     def test_readers_reuse_the_shared_read_only_connection(self) -> None:
         real_open = cli_search._read_only_connection
         opened: list[Path] = []
@@ -1191,6 +1217,18 @@ class McpSectionToolDispatchTests(unittest.TestCase):
             self.assertIn(term, description)
         for term in ("module", "week", "kind", "since", "rerank"):
             self.assertNotIn(term, description)
+
+    def test_list_modules_description_references_real_filters(self) -> None:
+        server = McpServer()
+        response = server.handle_message({"jsonrpc": "2.0", "id": 1, "method": "tools/list"})
+        assert response is not None
+        tools = {tool["name"]: tool for tool in response["result"]["tools"]}
+        description = tools["list_modules"]["description"]
+        # get_section takes no module or week filters, so it must not be
+        # advertised as a consumer of them.
+        self.assertNotIn("get_section", description)
+        self.assertIn("search", description)
+        self.assertIn("similar", description)
 
     def test_get_section_reader_errors_are_isError(self) -> None:
         def boom(

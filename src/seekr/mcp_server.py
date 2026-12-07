@@ -5,6 +5,7 @@ from __future__ import annotations
 import dataclasses
 import json
 import logging
+import os
 import sqlite3
 import sys
 from collections.abc import Callable, Iterator, Mapping
@@ -170,7 +171,7 @@ _TOOLS: list[dict[str, Any]] = [
         "description": (
             "List the course modules present in the index with their document "
             "counts, chunk counts and sorted weeks. Use the module and week "
-            "values to filter search, similar and get_section calls."
+            "values to filter search and similar calls."
         ),
         "inputSchema": {"type": "object", "properties": {}},
     },
@@ -279,20 +280,21 @@ def _find_document(
     """Return ``(doc_id, path, kind, module, week)`` for an indexed *path*.
 
     The database is checked first with the caller's exact string, so a path
-    taken from a search hit resolves without touching the filesystem.
-    Expanded, resolved and Unicode-normalised variants follow.  Letter case
-    is folded only on platforms whose filesystem ignores it, mirroring the
-    store's path rules.
+    taken from a search hit resolves without touching the filesystem.  Misses
+    fall back to purely lexical variants (expanduser, cwd-anchored normpath,
+    NFC normalisation); the filesystem is never probed, so an untrusted path
+    cannot trigger disk or network (SMB) access.  Letter case is folded only
+    on platforms whose filesystem ignores it, mirroring the store's path rules.
     """
     raw = str(path)
     row = _document_row(conn, [raw])
     if row is not None:
         return _document_tuple(row)
 
-    expanded = str(Path(raw).expanduser())
-    resolved = str(Path(expanded).resolve(strict=False))
+    expanded = os.path.expanduser(raw)
+    absolute = os.path.abspath(expanded)
     variants: list[str] = []
-    for value in (expanded, resolved):
+    for value in (expanded, absolute):
         for candidate in (value, pathnorm.normalize_unicode(value)):
             if candidate != raw and candidate not in variants:
                 variants.append(candidate)
@@ -303,7 +305,7 @@ def _find_document(
     if pathnorm.case_insensitive():
         row = conn.execute(
             f"{_DOCUMENT_SQL} WHERE lower(path) = lower(?)",
-            (pathnorm.normalize_unicode(resolved),),
+            (pathnorm.normalize_unicode(absolute),),
         ).fetchone()
         if row is not None:
             return _document_tuple(row)
@@ -311,14 +313,9 @@ def _find_document(
 
 
 def _raise_not_indexed(path: str) -> NoReturn:
-    resolved = Path(path).expanduser().resolve(strict=False)
-    if resolved.is_file():
-        raise LookupError(
-            f"file exists but is not indexed: {path}; run `seekr index` and try again"
-        )
     raise LookupError(
-        f"path is not indexed: {path}; use the `search` tool to find indexed "
-        "paths, or run `seekr index`"
+        f"path is not indexed: {path}; run `seekr index` or pass an "
+        "indexed path from the `search` tool"
     )
 
 
