@@ -7,6 +7,7 @@ from dataclasses import dataclass
 
 from .course import display_module
 from .models import Hit
+from .snippets import stem_terms
 
 __all__ = [
     "SPREAD_CANDIDATES",
@@ -21,8 +22,9 @@ __all__ = [
 SPREAD_CANDIDATES = 30
 
 # Spread candidates must score within this fraction of the best candidate
-# score (in the search mode's ranking direction) to count as relevant.
-SPREAD_RELATIVE_MARGIN = 0.2
+# score (in the search mode's ranking direction) to count as relevant without
+# a strong lexical match of the query.
+SPREAD_RELATIVE_MARGIN = 0.05
 
 
 @dataclass(frozen=True)
@@ -35,33 +37,42 @@ class SpreadGroup:
     chunk_ids: tuple[int, ...]
 
 
-def filter_spread_hits(
-    hits: Sequence[Hit],
-    spread_hits: Sequence[Hit],
-    mode: str,
-) -> list[Hit]:
+def _highlighted_terms(hit: Hit) -> set[str]:
+    """Return the distinct stemmed query terms highlighted in ``hit``."""
+    terms: set[str] = set()
+    snippet = str(hit.snippet)
+    for start, end in hit.highlights:
+        terms.update(stem_terms(snippet[start:end]))
+    return terms
+
+
+def filter_spread_hits(spread_hits: Sequence[Hit], mode: str) -> list[Hit]:
     """Keep the spread candidates that are genuinely relevant to the query.
 
-    A candidate survives when it appears among the returned *hits*, lexically
-    matches a query term (non-empty ``highlights``), or scores within
-    ``SPREAD_RELATIVE_MARGIN`` of the best candidate score for *mode*.
-    ``keyword`` and ``vector`` rank lower scores first, ``hybrid`` ranks higher
-    scores first.
+    A candidate survives when it matches enough of the query lexically or
+    scores within ``SPREAD_RELATIVE_MARGIN`` of the best candidate score for
+    *mode* (``keyword`` and ``vector`` rank lower scores first, ``hybrid``
+    ranks higher scores first).  When any candidate matches several distinct
+    query terms, a single incidental term mention is no longer enough on its
+    own: such candidates must also score within the margin.  Appearing among
+    the displayed top-``k`` hits never bypasses this check, so unrelated
+    vector-tail hits never become spread chips.
     """
     if not spread_hits:
         return []
 
-    shown = {int(hit.chunk_id) for hit in hits}
     lower_is_better = mode in ("keyword", "vector")
     scores = [float(hit.score) for hit in spread_hits]
     best = min(scores) if lower_is_better else max(scores)
     tolerance = SPREAD_RELATIVE_MARGIN * abs(best)
+    matched_terms = [_highlighted_terms(hit) for hit in spread_hits]
+    required_terms = 2 if any(len(terms) > 1 for terms in matched_terms) else 1
 
     kept: list[Hit] = []
-    for hit in spread_hits:
+    for hit, terms in zip(spread_hits, matched_terms):
         score = float(hit.score)
         within = score <= best + tolerance if lower_is_better else score >= best - tolerance
-        if int(hit.chunk_id) in shown or hit.highlights or within:
+        if len(terms) >= required_terms or within:
             kept.append(hit)
     return kept
 

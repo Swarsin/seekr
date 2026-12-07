@@ -1592,9 +1592,7 @@ class WebService:
         if spread_hits is not None:
             from .spread import compute_spread, filter_spread_hits, spread_to_dict
 
-            relevant_hits = filter_spread_hits(  # type: ignore[arg-type]
-                hits, spread_hits, spread_mode
-            )
+            relevant_hits = filter_spread_hits(spread_hits, spread_mode)  # type: ignore[arg-type]
             groups = compute_spread(relevant_hits)  # type: ignore[arg-type]
             spread_payload = tuple(spread_to_dict(group) for group in groups)
         is_wsl = platform_info.is_wsl()

@@ -22,6 +22,7 @@ def _hit(
     week: int | None,
     *,
     score: float | None = None,
+    snippet: str = "topic match",
     highlights: tuple[tuple[int, int], ...] = (),
 ) -> Hit:
     return Hit(
@@ -29,7 +30,7 @@ def _hit(
         path=f"/course/{module or 'root'}/{week or 'other'}/{chunk_id}.md",
         locator="L1",
         loc_start=1.0,
-        snippet="topic match",
+        snippet=snippet,
         score=1.0 / max(1, chunk_id) if score is None else score,
         kind="markdown",
         module=module,
@@ -43,7 +44,7 @@ class SpreadTests(unittest.TestCase):
         self.assertEqual(SPREAD_CANDIDATES, 30)
 
     def test_relative_margin_constant(self) -> None:
-        self.assertEqual(SPREAD_RELATIVE_MARGIN, 0.2)
+        self.assertEqual(SPREAD_RELATIVE_MARGIN, 0.05)
 
     def test_groups_ordered_with_first_marked(self) -> None:
         hits = [
@@ -155,51 +156,85 @@ class UncategorisedSpreadTests(unittest.TestCase):
 
 
 class FilterSpreadHitsTests(unittest.TestCase):
-    def test_keeps_candidates_shown_in_returned_hits(self) -> None:
-        shown = [_hit(1, "ml", 2, score=0.20), _hit(9, "ds", 1, score=0.95)]
-        candidates = [shown[0], shown[1], _hit(7, "logic", 1, score=0.95)]
-        self.assertEqual(filter_spread_hits(shown, candidates, "vector"), shown)
+    def test_unrelated_shown_hits_are_rejected(self) -> None:
+        # A candidate that merely appears among the displayed top-k hits has
+        # no lexical match and scores far below the top cluster.
+        candidates = [
+            _hit(1, "ml", 2, score=0.20),
+            _hit(9, "ds", 1, score=0.95),
+            _hit(7, "logic", 1, score=0.95),
+        ]
+        self.assertEqual(filter_spread_hits(candidates, "vector"), [candidates[0]])
 
     def test_keeps_lexical_matches_beyond_the_score_threshold(self) -> None:
-        displayed = [_hit(1, "ml", 2, score=0.20)]
-        lexical = _hit(7, "ml", 4, score=0.90, highlights=((0, 6),))
-        candidates = [displayed[0], lexical]
-        self.assertEqual(filter_spread_hits(displayed, candidates, "vector"), candidates)
+        candidates = [
+            _hit(1, "ml", 2, score=0.20),
+            _hit(7, "ml", 4, score=0.90, highlights=((0, 5),)),
+        ]
+        self.assertEqual(filter_spread_hits(candidates, "vector"), candidates)
 
     def test_vector_tail_beyond_relative_margin_is_dropped(self) -> None:
-        displayed = [_hit(1, "ml", 2, score=0.20)]
-        near = _hit(2, "ml", 3, score=0.23)
-        noise = _hit(3, "ds", 1, score=0.50)
-        candidates = [displayed[0], near, noise]
-        self.assertEqual(filter_spread_hits(displayed, candidates, "vector"), [displayed[0], near])
+        candidates = [
+            _hit(1, "ml", 2, score=0.20),
+            _hit(2, "ml", 3, score=0.208),
+            _hit(3, "ds", 1, score=0.50),
+        ]
+        self.assertEqual(filter_spread_hits(candidates, "vector"), candidates[:2])
 
     def test_keyword_bm25_ranks_lower_is_better(self) -> None:
-        displayed = [_hit(1, "ml", 2, score=-4.0)]
-        near = _hit(2, "ml", 3, score=-3.5)
-        weak = _hit(3, "ds", 1, score=-1.0)
-        candidates = [displayed[0], near, weak]
-        self.assertEqual(filter_spread_hits(displayed, candidates, "keyword"), [displayed[0], near])
+        candidates = [
+            _hit(1, "ml", 2, score=-4.0),
+            _hit(2, "ml", 3, score=-3.9),
+            _hit(3, "ds", 1, score=-1.0),
+        ]
+        self.assertEqual(filter_spread_hits(candidates, "keyword"), candidates[:2])
 
     def test_hybrid_rrf_ranks_higher_is_better(self) -> None:
-        displayed = [_hit(1, "ml", 2, score=0.032)]
-        near = _hit(2, "ml", 3, score=0.027)
-        far = _hit(3, "ds", 1, score=0.010)
-        candidates = [displayed[0], near, far]
-        self.assertEqual(filter_spread_hits(displayed, candidates, "hybrid"), [displayed[0], near])
+        candidates = [
+            _hit(1, "ml", 2, score=0.032),
+            _hit(2, "ml", 3, score=0.031),
+            _hit(3, "ds", 1, score=0.010),
+        ]
+        self.assertEqual(filter_spread_hits(candidates, "hybrid"), candidates[:2])
 
-    def test_multi_week_lexical_appearances_survive(self) -> None:
-        displayed = [_hit(1, "ml", 2, score=0.032)]
-        week1 = _hit(2, "ml", 1, score=0.010, highlights=((0, 6),))
-        week3 = _hit(3, "ml", 3, score=0.010, highlights=((0, 6),))
-        noise = _hit(4, "logic", 1, score=0.010)
-        candidates = [displayed[0], week1, week3, noise]
-        self.assertEqual(
-            filter_spread_hits(displayed, candidates, "hybrid"),
-            [displayed[0], week1, week3],
+    def test_multi_term_queries_drop_incidental_single_term_mentions(self) -> None:
+        strong = _hit(
+            1,
+            "ml",
+            2,
+            score=0.032,
+            snippet="bias variance",
+            highlights=((0, 4), (5, 13)),
         )
+        incidental = _hit(
+            2,
+            "ml",
+            1,
+            score=0.027,
+            snippet="bias padding",
+            highlights=((0, 4),),
+        )
+        close_to_top = _hit(
+            3,
+            "ml",
+            3,
+            score=0.031,
+            snippet="bias padding",
+            highlights=((0, 4),),
+        )
+        candidates = [strong, incidental, close_to_top]
+        self.assertEqual(filter_spread_hits(candidates, "hybrid"), [strong, close_to_top])
+
+    def test_single_term_queries_keep_single_term_appearances(self) -> None:
+        top = _hit(1, "ml", 2, score=0.032)
+        week1 = _hit(2, "ml", 1, score=0.010, highlights=((0, 5),))
+        week3 = _hit(3, "ml", 3, score=0.010, highlights=((0, 5),))
+        noise = _hit(4, "logic", 1, score=0.010)
+        candidates = [top, week1, week3, noise]
+        self.assertEqual(filter_spread_hits(candidates, "hybrid"), [top, week1, week3])
 
     def test_empty_candidates_return_no_spread(self) -> None:
-        self.assertEqual(filter_spread_hits([_hit(1, "ml", 2)], [], "vector"), [])
+        self.assertEqual(filter_spread_hits([], "vector"), [])
 
 
 if __name__ == "__main__":
