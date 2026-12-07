@@ -20,6 +20,6 @@
     "resources": { "../../dist/seekr-sidecar/": "sidecar/" },
     "icon": ["icons/icon.png", "icons/icon.ico", "icons/icon.icns"],
     "createUpdaterArtifacts": false,
-    "windows": { "webviewInstallMode": { "type": "offlineInstaller" } }
+    "windows": { "webviewInstallMode": { "type": "embedBootstrapper" } }
   }
 }

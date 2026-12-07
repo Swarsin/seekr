@@ -63,8 +63,11 @@ cargo tauri build
 The generated icons are ignored build inputs. `desktop.yml` is a manual-only
 workflow for Windows x64 and separate macOS arm64/x86_64 installers; it publishes
 no release. The macOS Python is uv-managed to retain SQLite extension loading.
-Windows bundles the offline WebView2 installer rather than requiring a runtime
-download. Each installer is gated at 500 MB; <=300 MB is the target.
+Windows 10 and 11 already include the WebView2 runtime, so the Windows
+installers embed only Microsoft's small WebView2 bootstrapper
+(`webviewInstallMode: embedBootstrapper`) as a fallback. On a machine without
+WebView2, the bootstrapper downloads it during installation, which needs an
+internet connection. Each installer is gated at 500 MB; <=300 MB is the target.
 
 `desktop/core/Cargo.lock` and `desktop/src-tauri/Cargo.lock` are committed so
 builds resolve the same crates. Update them deliberately (`cargo update`) and

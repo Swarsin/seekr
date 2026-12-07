@@ -21,8 +21,11 @@ describe the intended acceptance path, not a successful native test result.
 On Windows, open the installer and follow its prompts. On macOS, open the
 matching DMG and drag seekr into Applications. The installed app must need no
 terminal, Python installation, model cache or first-run download: the sidecar,
-embedding model and web UI are bundled. Windows builds include offline
-WebView2 setup if that runtime is missing.
+embedding model and web UI are bundled. On Windows, seekr uses the Microsoft
+Edge WebView2 runtime, which Windows 10 and 11 already include. If it is
+missing (for example on an older or customised Windows 10), the installer's
+small built-in WebView2 bootstrapper downloads it during installation, so
+that case needs an internet connection.
 
 Unsigned development builds may trigger Windows SmartScreen or macOS
 Gatekeeper. Verify the build's provenance before choosing Windows **More info →
