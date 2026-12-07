@@ -818,15 +818,21 @@ test("clicking a topic chip searches that term scoped to its module and week", a
   await panel.fire("toggle");
   await app.settle();
   const chip = text => buttonsIn(app.doc.getElementById("topics-body")).find(node => node.textContent === text);
+  chip("validity").focus();
   await chip("validity").fire("click");
   await app.settle();
+  assert.equal(panel.open, false, "clicking a topic chip collapses Topics by week");
+  assert.equal(app.doc.activeElement, app.doc.getElementById("query"),
+    "clicking a topic chip moves focus from the collapsed panel to the search input");
   assert.equal(app.doc.getElementById("query").value, "validity");
   let body = searchBodies(app).at(-1);
   assert.deepEqual([body.query, body.module, body.week], ["validity", "logic", "1"]);
   assert.equal(app.doc.getElementById("module-filter").value, "logic");
 
+  panel.open = true;
   await chip("<b>proof</b>").fire("click");
   await app.settle();
+  assert.equal(panel.open, false);
   body = searchBodies(app).at(-1);
   assert.deepEqual([body.query, body.module, body.week], ["<b>proof</b>", "logic", undefined]);
   assert.equal(app.doc.getElementById("week-from").value, "");
@@ -845,12 +851,13 @@ test("clicking a topic chip searches that term scoped to its module and week", a
 
 test("a week 0 topic chip shows week 0 passages instead of clamping to week 1", async () => {
   const app = await boot({
-    topics:[{module:"logic", week:0, doc_count:1, terms:["syllabus"]}],
-    search:() => ({hits:[
-      hitNamed("intro.md", {chunk_id:1, week:0}),
-      hitNamed("later.md", {chunk_id:2, week:1}),
-      hitNamed("other.md", {chunk_id:3, week:0, module:"math"}),
-    ], took_ms:1, spread:[]}),
+    topics:[{module:"logic", week:0, doc_count:2, terms:["syllabus"]}],
+    search:(body) => ({hits:[
+      hitNamed("intro.md", {chunk_id:1, week:0, material_type:"notes"}),
+      hitNamed("exam0.md", {chunk_id:4, week:0, material_type:"past_paper"}),
+      hitNamed("later.md", {chunk_id:2, week:1, material_type:"notes"}),
+      hitNamed("other.md", {chunk_id:3, week:0, module:"math", material_type:"notes"}),
+    ].filter(hit => !body.material || hit.material_type === body.material), took_ms:1, spread:[]}),
   });
   const panel = app.doc.getElementById("topics-panel");
   panel.open = true;
@@ -867,8 +874,77 @@ test("a week 0 topic chip shows week 0 passages instead of clamping to week 1", 
   assert.equal(body.k, 50, "week 0 passages are picked from the widest allowed slice");
   assert.equal(app.doc.getElementById("week-from").value, "");
   assert.equal(app.doc.getElementById("week-to").value, "");
-  assert.deepEqual(shownNames(app), ["intro.md"]);
+  assert.deepEqual(shownNames(app), ["intro.md", "exam0.md"]);
   assert.match(app.doc.getElementById("results-meta").textContent, /in logic · Week 0/);
+
+  const material = app.doc.getElementById("filter-material");
+  material.value = "notes";
+  await material.fire("change");
+  await app.settle();
+  const rerun = searchBodies(app).at(-1);
+  assert.equal(rerun.material, "notes");
+  assert.equal(rerun.module, "logic");
+  assert.equal(rerun.week, undefined);
+  assert.equal(rerun.k, 50, "material rerun keeps the widest slice for week 0");
+  assert.deepEqual(shownNames(app), ["intro.md"], "material rerun preserves Week 0 scope and excludes Week 1");
+  assert.match(app.doc.getElementById("results-meta").textContent, /in logic · Week 0/);
+});
+
+test("changing material while switching from week 0 to week 1 lets the pending search own scope", async () => {
+  let holdNext = false;
+  let releasePending = null;
+  const app = await boot({
+    topics:[
+      {module:"logic", week:0, doc_count:1, terms:["syllabus"]},
+      {module:"logic", week:1, doc_count:1, terms:["entailment"]},
+    ],
+    search:(body) => {
+      if (holdNext) {
+        holdNext = false;
+        return new Promise((resolve) => {
+          releasePending = () => resolve({
+            hits:[hitNamed("week1_notes.md", {chunk_id:10, week:1, material_type:"notes"})],
+            took_ms:1,
+            spread:[],
+          });
+        });
+      }
+      return {
+        hits:[
+          hitNamed("intro.md", {chunk_id:1, week:0, material_type:"notes"}),
+          hitNamed("week1_notes.md", {chunk_id:10, week:1, material_type:"notes"}),
+        ].filter(hit => !body.week || String(hit.week) === String(body.week)),
+        took_ms:1,
+        spread:[],
+      };
+    },
+  });
+  const panel = app.doc.getElementById("topics-panel");
+  panel.open = true;
+  await panel.fire("toggle");
+  await app.settle();
+  const chip = text => buttonsIn(app.doc.getElementById("topics-body")).find(node => node.textContent === text);
+  await chip("syllabus").fire("click");
+  await app.settle();
+  assert.deepEqual(shownNames(app), ["intro.md"]);
+
+  panel.open = true;
+  holdNext = true;
+  await chip("entailment").fire("click");
+  const material = app.doc.getElementById("filter-material");
+  material.value = "notes";
+  await material.fire("change");
+  if (releasePending) {
+    releasePending();
+  }
+  await app.settle();
+
+  const finalBody = searchBodies(app).at(-1);
+  assert.equal(finalBody.query, "entailment");
+  assert.equal(finalBody.week, "1");
+  assert.equal(finalBody.material, "notes");
+  assert.equal(finalBody.k, 10, "pending week 1 search must not inherit stale week 0 widened slice");
+  assert.deepEqual(shownNames(app), ["week1_notes.md"], "week 1 passage stays visible instead of being hidden by stale week 0 scope");
 });
 
 test("topics by week explains an empty map and never loads in quick search", async () => {
@@ -926,8 +1002,15 @@ test("the material filter is counted, sent, cleared and skipped in quick search"
   material.value = "past_paper";
   await material.fire("change");
   assert.equal(count.textContent, "(1 active)");
+  assert.equal(searchBodies(app).length, 0, "changing material with an empty query does not search");
   await searchFor(app, "alpha");
   assert.equal(searchBodies(app).at(-1).material, "past_paper");
+  const beforeSwitch = searchBodies(app).length;
+  material.value = "lecture";
+  await material.fire("change");
+  await app.settle();
+  assert.equal(searchBodies(app).length, beforeSwitch + 1, "changing material reruns an active search");
+  assert.equal(searchBodies(app).at(-1).material, "lecture");
   await app.doc.getElementById("filters-clear").fire("click");
   await app.settle();
   assert.equal(material.value, "");

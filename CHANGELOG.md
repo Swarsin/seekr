@@ -14,8 +14,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `ocr_min_words`, using RapidOCR or Tesseract; `seekr doctor` reports the
   selected backend and how to install one.
 - Course material-type labels inferred from folder and file names (`lecture`,
-  `notes`, `past_paper`, `coursework`, `lab`).
-- Weekly TF-IDF topic map (`GET /api/topics`) with key terms per module and week.
+  `notes`, `past_paper`, `coursework`, `lab`), with `--material` filtering and
+  labels in `seekr search`, `material` filtering and `material_type` output in
+  MCP `search`/`similar` and `POST /api/search`/`/api/similar`, plus compact
+  result badges and a reactive **Material** filter in the web UI.
+- Weekly TF-IDF topic map (`GET /api/topics`) with key terms per module and
+  week, surfaced in a collapsible **Topics by week** strip in the web UI whose
+  term chips run module-scoped (and, for labelled weeks, week-scoped) searches.
+- Offline `"Did you mean"` spelling suggestions when keyword matching finds no
+  exact hit on a non-empty index, printed for in-process `seekr search` text
+  output and shown as a clickable suggestion bar in both the main web UI and
+  `/quick`.
 - Pinned study topics (`GET`/`POST`/`DELETE /api/pins`) with a **Pinned topics**
   strip that shows which modules and weeks currently match each saved query.
 - MCP `get_section` and `list_modules` tools, and a `seekr://modules` resource

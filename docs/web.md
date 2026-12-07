@@ -152,10 +152,15 @@ Expand **Filters** for additional filters:
 
 - **Folder or path starts with** — a literal full-path prefix. Use a full path; `~` is not expanded in this filter.
 - **File type** — Any type, PDF, Markdown (including HTML, LaTeX and Org), Plain text, Source code, Transcript, Word (`.docx`), Slides (`.pptx`), or Notebook (`.ipynb`).
+- **Material** — All, Lecture, Notes, Past paper, Coursework, or Lab (inferred from folder and file names under each configured root). Changing **Material** immediately reruns an active search.
 - **Changed** — Any time, the last day, week, 30 days, or year, or a specific **Since date**.
 - **Most results** — 1 to 50; default 10. **Passages per file** — 1 to 10; default 2.
 
 **Clear filters** resets all filters (including **Module** and **Week from** / **Week to**) back to their defaults.
+
+### Topics by week
+
+Expand **Topics by week** to browse key terms grouped by module and week (`GET /api/topics`). Choosing a topic chip fills the search box, scopes the search to that module (and week when labelled; unlabelled **No week** chips scope by module only), collapses the panel, moves focus to the search box, and runs the search immediately.
 
 ### Pinned topics
 
@@ -165,7 +170,9 @@ Choose **Pin topic** next to the search box to save the current query, and open 
 
 When a search matches across course modules or weeks, an **Appears in** strip displays clickable chips per module (such as `Week 1 (first)`, `Week 3`, or `other`). Clicking a chip filters the displayed results to that group; clicking it again or choosing **All results** clears the group filter.
 
-Each result card stacks its information: a pill row with the module, week, file type, and a human-readable locator (omitting missing values), then the file name, then the full path, and finally the matching passage on its own line with stemmed query highlights rendered safely as `<mark>` text nodes (paths and snippets are never interpreted as HTML).
+Each result card stacks its information: a pill row with the module, week, inferred material type, file type, and a human-readable locator (omitting missing values), then the file name, then the full path, and finally the matching passage on its own line with stemmed query highlights rendered safely as `<mark>` text nodes (paths and snippets are never interpreted as HTML).
+
+When keyword matching finds no exact hit on a non-empty index and an indexed spelling is close to a mistyped query word, a clickable **Did you mean** bar appears above the results (on both `/` and `/quick`); choosing a suggestion fills the query box and reruns the search immediately.
 
 Click any result card (or its **Preview** button) to open the **Preview** panel. On a wide window, such as the desktop app’s default 1100×760 window, the preview opens as a split beside the results; below 860px it becomes a slide-over drawer over the results with a dimmed backdrop. **Close**, Escape, or a click on the backdrop dismisses it and returns focus to the card that opened it. The panel shows:
 

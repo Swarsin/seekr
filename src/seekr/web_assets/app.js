@@ -63,6 +63,7 @@
     searchAbort: null,
     searchOwner: null,
     pinnedSpreadGroup: null,
+    pendingSpreadGroup: null,
     widenedSpreadKey: null,
     lastLowConfidence: false,
     previewReturnChunkId: null,
@@ -774,7 +775,8 @@
     var moduleSelect = byId("module-filter");
     var hasWeek = typeof week === "number" && isFinite(week);
     var serverWeek = hasWeek && week >= 1 && week <= 99 && Math.floor(week) === week;
-    byId("query").value = term;
+    var queryInput = byId("query");
+    queryInput.value = term;
     ensureOption(moduleSelect, module, displayModule(module) || module);
     moduleSelect.value = module;
     renderWeekOptions();
@@ -785,6 +787,13 @@
       }
       select.value = serverWeek ? String(week) : "";
     });
+    var topicsPanel = byId("topics-panel");
+    if (topicsPanel) {
+      topicsPanel.open = false;
+    }
+    if (typeof queryInput.focus === "function") {
+      queryInput.focus();
+    }
     renderFilterCount();
     if (hasWeek && !serverWeek) {
       var limits = session.limits || {};
@@ -1920,6 +1929,7 @@
     var owner = {};
     state.searchAbort = controller;
     state.searchOwner = owner;
+    state.pendingSpreadGroup = opts.spreadGroup || null;
     try {
       var result = await api("POST", "/api/search", body, { signal: controller ? controller.signal : undefined });
       if (seq !== state.searchSeq || state.searchQueued) {
@@ -1940,6 +1950,7 @@
       if (state.searchOwner === owner) {
         state.searchOwner = null;
         state.searchAbort = null;
+        state.pendingSpreadGroup = null;
         setSearchBusy(false);
         if (state.searchQueued) {
           state.searchQueued = false;
@@ -4029,9 +4040,37 @@
         rerunCourseSearch();
       });
     });
-    ["filter-path", "filter-kind", "filter-since", "filter-material", "filter-k", "filter-per-file", "filter-since-date"].forEach(function (id) {
+    ["filter-path", "filter-kind", "filter-since", "filter-k", "filter-per-file", "filter-since-date"].forEach(function (id) {
       byId(id).addEventListener("input", renderFilterCount);
       byId(id).addEventListener("change", renderFilterCount);
+    });
+    byId("filter-material").addEventListener("input", renderFilterCount);
+    byId("filter-material").addEventListener("change", function () {
+      renderFilterCount();
+      if (!byId("query").value.trim()) {
+        cancelPendingSearch();
+        return;
+      }
+      if (!state.searchShown && !state.searchInFlight) {
+        return;
+      }
+      var activePinned = state.searchInFlight
+        ? state.pendingSpreadGroup
+        : (state.pinnedSpreadGroup && state.selectedSpreadKey === spreadKey(state.pinnedSpreadGroup)
+          ? state.pinnedSpreadGroup
+          : null);
+      if (activePinned) {
+        var limits = session.limits || {};
+        var perFile = Math.max(numberOr(limits.per_file_min, 1), Math.min(numberOr(limits.per_file_max, 10), 2));
+        runSearch({
+          supersede: true,
+          k: numberOr(limits.k_max, 50),
+          perFile: perFile,
+          spreadGroup: { module: activePinned.module, week: activePinned.week },
+        });
+        return;
+      }
+      runSearch({ supersede: true });
     });
     byId("filters-clear").addEventListener("click", function () {
       clearFilters();
