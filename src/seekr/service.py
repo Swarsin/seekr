@@ -100,6 +100,44 @@ def stored_dim(cfg: Config) -> int | None:
     return dim if dim > 0 else None
 
 
+# Native extension modules that the prewarm, index and request threads would
+# otherwise import for the first time while other threads are being created.
+NATIVE_PRELOAD_MODULES = (
+    "numpy",
+    "onnxruntime",
+    "tokenizers",
+    "sqlite_vec",
+    "pymupdf",
+    "docx",
+    "pptx",
+    "tree_sitter_language_pack",
+)
+
+
+def preload_native_modules(modules: tuple[str, ...] = NATIVE_PRELOAD_MODULES) -> None:
+    """Import native libraries on the calling thread before other threads start.
+
+    On Windows, loading a DLL holds the process loader lock, which every new
+    thread must take before it runs. The frozen sidecar deadlocked when the
+    prewarm thread was loading numpy's DLL (with its bundled OpenBLAS) while
+    the HTTP server was starting a request thread: the load never finished,
+    the new thread never ran, and every request hung. Loading these modules
+    first, before any other thread exists, removes that race (~200 ms).
+    """
+    import importlib
+
+    for name in modules:
+        try:
+            importlib.import_module(name)
+        except Exception as exc:  # noqa: BLE001 - preloading must never block startup
+            # A missing or broken optional library fails later, where it is
+            # used and reported properly; preloading is only an optimisation.
+            log_event(
+                _LOGGER, logging.DEBUG, "service.preload_failed",
+                module=name, error=type(exc).__name__,
+            )
+
+
 def start_prewarm(embedder: Embedder, stop_event: threading.Event) -> threading.Thread:
     """Load the model on a daemon thread so the first query is warm."""
 
@@ -237,6 +275,9 @@ class SeekrService:
                 self._emit("existing", existing)
             raise ServiceAlreadyRunning(existing.port, existing)
         self._lifetime_lock = lifetime_lock
+        # Before the HTTP, watcher, prewarm and index threads start (Windows
+        # loader-lock deadlock; see preload_native_modules).
+        preload_native_modules()
         try:
             info = self._bind_and_publish(service_file)
         except BaseException:
