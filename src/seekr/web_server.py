@@ -26,13 +26,16 @@ from collections.abc import Callable
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
-from urllib.parse import urlsplit
+from urllib.parse import parse_qsl, urlsplit
 
 from . import pathnorm
 from .web_contract import (
     ASSET_ALLOWLIST,
     ASSET_MIME_TYPES,
     LIMITS,
+    TOPICS_TOP_K_DEFAULT,
+    TOPICS_TOP_K_MAX,
+    TOPICS_TOP_K_MIN,
     ApiError,
     SearchRequest,
     SimilarRequest,
@@ -76,6 +79,8 @@ _CONTENT_LENGTH_RE = re.compile(r"[0-9]+")
 _JOB_ID_RE = re.compile(r"[A-Za-z0-9_.~-]{1,200}")
 _PREVIEW_QUERY_RE = re.compile(r"chunk=([1-9][0-9]{0,18})")
 _PREVIEW_ROUTES = frozenset({"preview", "preview_page"})
+_TOPICS_INT_RE = re.compile(r"[+-]?[0-9]{1,18}")
+_TOPICS_QUERY_KEYS = frozenset({"module", "top_k"})
 
 #: Bounded post-response drain so an early error does not reset the client
 #: before it can read the JSON envelope.  The one-second grace is shorter than
@@ -108,6 +113,7 @@ _API_ROUTES: dict[str, tuple[str, frozenset[str]]] = {
     "/api/roots": ("roots", frozenset({_GET_METHOD, _POST_METHOD})),
     "/api/roots/remove": ("roots_remove", frozenset({_POST_METHOD})),
     "/api/course": ("course", frozenset({_GET_METHOD})),
+    "/api/topics": ("topics", frozenset({_GET_METHOD})),
     "/api/preview": ("preview", frozenset({_GET_METHOD})),
     "/api/preview/page": ("preview_page", frozenset({_GET_METHOD})),
     "/api/open": ("open", frozenset({_POST_METHOD})),
@@ -418,6 +424,41 @@ def _validate_reindex(body: dict[str, Any]) -> tuple[bool, bool]:
 def _validate_empty_body(body: dict[str, Any]) -> None:
     if body:
         raise _invalid("request body must be an empty object")
+
+
+def _parse_topics_query(raw_query: str) -> tuple[str | None, int]:
+    """Parse optional ``module`` and ``top_k`` query parameters for ``/api/topics``."""
+    if not raw_query:
+        raise _invalid("query string must not be empty")
+    try:
+        pairs = parse_qsl(raw_query, keep_blank_values=True, strict_parsing=True)
+    except ValueError:
+        raise _invalid("malformed query string") from None
+    seen: set[str] = set()
+    module: str | None = None
+    top_k = TOPICS_TOP_K_DEFAULT
+    for key, value in pairs:
+        if key not in _TOPICS_QUERY_KEYS:
+            raise _invalid("query string contains an unknown parameter")
+        if key in seen:
+            raise _invalid(f"duplicate {key} query parameter", field=key)
+        seen.add(key)
+        if _has_surrogate(value) or "\x00" in value:
+            raise _invalid(f"{key} query parameter contains invalid characters", field=key)
+        if key == "module":
+            if len(value) > LIMITS["query_chars"]:
+                raise _invalid(
+                    f"module must be at most {LIMITS['query_chars']} characters",
+                    field="module",
+                )
+            stripped = value.strip()
+            module = stripped or None
+        else:
+            if not _TOPICS_INT_RE.fullmatch(value):
+                raise _invalid("top_k must be an integer", field="top_k")
+            parsed = int(value, 10)
+            top_k = max(TOPICS_TOP_K_MIN, min(TOPICS_TOP_K_MAX, parsed))
+    return module, top_k
 
 
 def _json_content_type(value: str) -> bool:
@@ -1050,6 +1091,8 @@ class WebRequestHandler(BaseHTTPRequestHandler):
             self._check_token()
 
         preview_chunk_id: int | None = None
+        topics_module: str | None = None
+        topics_top_k: int = TOPICS_TOP_K_DEFAULT
         if name in _PREVIEW_ROUTES:
             if not has_query:
                 raise _invalid("chunk query parameter is required", field="chunk")
@@ -1060,6 +1103,9 @@ class WebRequestHandler(BaseHTTPRequestHandler):
                     field="chunk",
                 )
             preview_chunk_id = int(match.group(1), 10)
+        elif name == "topics":
+            if has_query:
+                topics_module, topics_top_k = _parse_topics_query(raw_query)
         elif has_query:
             raise _invalid("query strings are not supported for this route")
 
@@ -1126,6 +1172,12 @@ class WebRequestHandler(BaseHTTPRequestHandler):
             return route_label, 200
         if name == "course":
             self._send_json(200, backend.course().to_dict())
+            return route_label, 200
+        if name == "topics":
+            self._send_json(
+                200,
+                backend.topics(module=topics_module, top_k=topics_top_k).to_dict(),
+            )
             return route_label, 200
         if name == "preview":
             assert preview_chunk_id is not None
@@ -1204,6 +1256,7 @@ def _route_label(name: str) -> str:
         "roots": "/api/roots",
         "roots_remove": "/api/roots/remove",
         "course": "/api/course",
+        "topics": "/api/topics",
         "preview": "/api/preview",
         "preview_page": "/api/preview/page",
         "open": "/api/open",
