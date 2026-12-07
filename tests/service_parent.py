@@ -32,7 +32,8 @@ if __name__ == "__main__":
         child.kill()
         child.wait()
         raise RuntimeError("test parent did not create its own service")
+    # Report the PID the service itself announced (not child.pid, see above).
     # Never forward the token, even from this synthetic service.
-    print(json.dumps({"pid": child.pid, "port": info["port"]}), flush=True)
+    print(json.dumps({"pid": info["pid"], "port": info["port"]}), flush=True)
     while True:
         time.sleep(1)
