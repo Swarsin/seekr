@@ -40,8 +40,7 @@ impl Handshake {
 }
 
 pub fn parse_handshake(line: &str, expected_version: &str) -> Result<Handshake, &'static str> {
-    let info: Handshake =
-        serde_json::from_str(line).map_err(|_| "Invalid service handshake")?;
+    let info: Handshake = serde_json::from_str(line).map_err(|_| "Invalid service handshake")?;
     if info.version != expected_version {
         return Err("Service version mismatch; update or stop the CLI service");
     }
@@ -278,11 +277,14 @@ mod tests {
     #[cfg(unix)]
     fn owned_child_exits_on_pipe_eof() {
         let mut command = Command::new("/bin/sh");
-        command.args(["-c", concat!(
-            "printf '{\"event\":\"ready\",\"port\":8000,\"pid\":%s,",
-            "\"version\":\"0.3.1\",\"token\":\"abcdefghijklmnopqrstuvwxyz012345\"}\\n' $$; ",
-            "cat >/dev/null"
-        )]);
+        command.args([
+            "-c",
+            concat!(
+                "printf '{\"event\":\"ready\",\"port\":8000,\"pid\":%s,",
+                "\"version\":\"0.3.1\",\"token\":\"abcdefghijklmnopqrstuvwxyz012345\"}\\n' $$; ",
+                "cat >/dev/null"
+            ),
+        ]);
         let mut service =
             Sidecar::from_command(&mut command, "0.3.1", Duration::from_secs(2)).unwrap();
         assert!(service.is_owned());
