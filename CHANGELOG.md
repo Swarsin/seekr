@@ -21,6 +21,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Course setup wizard, Settings and keyboard quick-search flows in the existing
   web UI, with behavioral JavaScript regression tests and dark-mode support.
 
+## [0.3.1] - 2026-12-06
+
+### Fixed
+- `seekr init` and `seekr models pull --grammars` failed on fresh installs, and code files were split into fixed line windows instead of AST chunks, because the dependency resolved tree-sitter-language-pack 2.0.0, which removed the `download()` API seekr uses. The requirement is now `tree-sitter-language-pack>=0.1,<2`. If you already installed 0.3.0, run `pipx upgrade seekr-search` and then `seekr models pull --grammars`.
+
 ## [0.3.0] - 2026-11-24
 
 ### Upgrading from 0.2.0
