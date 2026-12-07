@@ -835,8 +835,40 @@ test("clicking a topic chip searches that term scoped to its module and week", a
   await chip("entropy").fire("click");
   await app.settle();
   body = searchBodies(app).at(-1);
-  assert.deepEqual([body.query, body.module, body.week], ["entropy", undefined, "2"],
-    "a module the course filter does not list searches every module");
+  assert.deepEqual([body.query, body.module, body.week], ["entropy", "math", "2"],
+    "a module the course filter does not list yet keeps its scope");
+  const moduleSelect = app.doc.getElementById("module-filter");
+  assert.equal(moduleSelect.value, "math");
+  assert.ok(moduleSelect.querySelectorAll("option").some(opt => opt.value === "math"),
+    "the topic module is added to the module filter");
+});
+
+test("a week 0 topic chip shows week 0 passages instead of clamping to week 1", async () => {
+  const app = await boot({
+    topics:[{module:"logic", week:0, doc_count:1, terms:["syllabus"]}],
+    search:() => ({hits:[
+      hitNamed("intro.md", {chunk_id:1, week:0}),
+      hitNamed("later.md", {chunk_id:2, week:1}),
+      hitNamed("other.md", {chunk_id:3, week:0, module:"math"}),
+    ], took_ms:1, spread:[]}),
+  });
+  const panel = app.doc.getElementById("topics-panel");
+  panel.open = true;
+  await panel.fire("toggle");
+  await app.settle();
+  const chip = buttonsIn(app.doc.getElementById("topics-body")).find(node => node.textContent === "syllabus");
+  assert.equal(chip.getAttribute("aria-label"), "Search syllabus in logic, Week 0");
+  await chip.fire("click");
+  await app.settle();
+  const body = searchBodies(app).at(-1);
+  assert.equal(body.query, "syllabus");
+  assert.equal(body.module, "logic");
+  assert.equal(body.week, undefined, "the server week filter starts at 1, so week 0 is never sent as 1");
+  assert.equal(body.k, 50, "week 0 passages are picked from the widest allowed slice");
+  assert.equal(app.doc.getElementById("week-from").value, "");
+  assert.equal(app.doc.getElementById("week-to").value, "");
+  assert.deepEqual(shownNames(app), ["intro.md"]);
+  assert.match(app.doc.getElementById("results-meta").textContent, /in logic · Week 0/);
 });
 
 test("topics by week explains an empty map and never loads in quick search", async () => {

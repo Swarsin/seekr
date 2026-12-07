@@ -1804,4 +1804,20 @@ select:disabled {
 }
 
 .quick-mode #topics-panel { display: none; }
-.quick-mode .did-you-mean { margin: var(--space-2) 0 0; }
+/* Quick search keeps the spelling bar to one short line so five complete
+   rows still fit a 640x420 window; its links skip the 44px touch height. */
+.quick-mode .did-you-mean {
+  margin: var(--space-1) 0 0;
+  font-size: var(--step--2);
+  line-height: 1.25rem;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.quick-mode .did-you-mean .button {
+  display: inline;
+  min-height: 0;
+  padding: 0;
+  font-size: inherit;
+  line-height: inherit;
+}

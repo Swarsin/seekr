@@ -23,6 +23,7 @@ import sys
 import threading
 import time
 from collections.abc import Callable
+from dataclasses import replace
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
@@ -374,7 +375,7 @@ def _optional_material(body: dict[str, Any]) -> str | None:
 def _validate_similar(body: dict[str, Any]) -> SimilarRequest:
     _reject_unknown_fields(
         body,
-        {"path", "k", "per_file", "path_prefix", "kind", "since", "module", "week"},
+        {"path", "k", "per_file", "path_prefix", "kind", "since", "module", "week", "material"},
     )
     path = _require_string(body, "path")
     if not pathnorm.is_absolute(path):
@@ -392,6 +393,7 @@ def _validate_similar(body: dict[str, Any]) -> SimilarRequest:
         since=_optional_string(body, "since"),
         module=_optional_string(body, "module"),
         week=_optional_string(body, "week"),
+        material=_optional_material(body),
     )
 
 
@@ -1267,7 +1269,9 @@ class WebRequestHandler(BaseHTTPRequestHandler):
         if name == "similar":
             assert body is not None
             similar_request = _validate_similar(body)
-            self._send_json(200, backend.similar(similar_request).to_dict())
+            # Similarity has no typed words, so no spelling suggestions either.
+            similar_result = replace(backend.similar(similar_request), did_you_mean=None)
+            self._send_json(200, similar_result.to_dict())
             return route_label, 200
         if name == "shutdown":
             assert body is not None

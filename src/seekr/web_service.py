@@ -1736,7 +1736,7 @@ class WebService:
         explain: bool = False,
         material: str | None = None,
         limit: int | None = None,
-        did_you_mean: Sequence[str] = (),
+        did_you_mean: Sequence[str] | None = (),
     ) -> SearchResult:
         material_roots = _material_roots(roots)
         typed = [(hit, _material_type(str(hit.path), material_roots)) for hit in hits]  # type: ignore[attr-defined]
@@ -1769,16 +1769,21 @@ class WebService:
             ),
             took_ms=took_ms,
             spread=spread_payload,
-            did_you_mean=tuple(did_you_mean),
+            did_you_mean=None if did_you_mean is None else tuple(did_you_mean),
         )
 
     @staticmethod
-    def _material_fetch_request(request: SearchRequest) -> SearchRequest:
+    def _material_pool(k: int) -> int:
+        """Return the bounded candidate pool a ``material`` filter retrieves."""
+        pool = max(_MATERIAL_CANDIDATES_MIN, _MATERIAL_CANDIDATES_PER_K * k)
+        return min(pool, _MATERIAL_CANDIDATES_MAX)
+
+    @classmethod
+    def _material_fetch_request(cls, request: SearchRequest) -> SearchRequest:
         """Widen ``k`` to the bounded candidate pool for a ``material`` search."""
         if request.material is None:
             return request
-        pool = max(_MATERIAL_CANDIDATES_MIN, _MATERIAL_CANDIDATES_PER_K * request.k)
-        return replace(request, k=min(pool, _MATERIAL_CANDIDATES_MAX))
+        return replace(request, k=cls._material_pool(request.k))
 
     @staticmethod
     def _spread_request(request: SearchRequest) -> SearchRequest:
@@ -2055,7 +2060,7 @@ class WebService:
             ) from exc
 
     @staticmethod
-    def _canonical_material(request: SearchRequest) -> str | None:
+    def _canonical_material(request: SearchRequest | SimilarRequest) -> str | None:
         """Validate ``material`` and return its canonical label (or ``None``)."""
         from .filters import normalize_material_type
 
@@ -2207,6 +2212,8 @@ class WebService:
                 message = f"{name} must be an integer from {low} to {high}"
                 raise ApiError(400, "invalid_request", message, {name: message})
         self._validate_search_filters(request)  # type: ignore[arg-type]
+        material = self._canonical_material(request)
+        fetch_k = request.k if material is None else self._material_pool(request.k)
         cfg = self._load_config()
 
         from .cli_search import get_similar_hits
@@ -2216,7 +2223,7 @@ class WebService:
             hits = list(
                 get_similar_hits(
                     request.path,
-                    k=request.k,
+                    k=fetch_k,
                     per_file=request.per_file,
                     path_prefix=request.path_prefix,
                     kind=request.kind,
@@ -2229,7 +2236,14 @@ class WebService:
             )
         except Exception as exc:
             raise self._map_search_error(exc) from exc
-        return self._search_result(hits, started, roots=cfg.roots)
+        return self._search_result(
+            hits,
+            started,
+            roots=cfg.roots,
+            material=material,
+            limit=request.k,
+            did_you_mean=None,
+        )
 
     # -- jobs: model check -------------------------------------------------
 

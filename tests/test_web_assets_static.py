@@ -415,3 +415,13 @@ class StudyWiringStaticTests(unittest.TestCase):
         self.assertIn(".topic-chip", self.css)
         self.assertIn(".did-you-mean", self.css)
         self.assertNotRegex(self.js, r"\.innerHTML|insertAdjacentHTML|outerHTML")
+
+    def test_quick_spelling_bar_is_one_compact_line(self) -> None:
+        # The real-browser check lives in test_web_wiring (slow); this keeps
+        # the rules that make five rows fit 640x420 with the bar shown.
+        bar = _css_block(self.css, ".quick-mode .did-you-mean")
+        self.assertIn("white-space: nowrap", bar)
+        self.assertIn("overflow: hidden", bar)
+        links = _css_block(self.css, ".quick-mode .did-you-mean .button")
+        self.assertIn("min-height: 0", links)
+        self.assertIn("padding: 0", links)

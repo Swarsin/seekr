@@ -24,7 +24,7 @@ import threading
 import time
 from collections.abc import Iterator
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -2700,7 +2700,9 @@ def test_similar_happy_path_maps_request_and_response() -> None:
     with running_server() as (server, backend):
         default = _post(server, "/api/similar", {"path": _abs("opencode", "a.md")})
         assert default.status == 200
-        assert default.json() == SEARCH_RESULT.to_dict()
+        # Similarity has no typed words, so the route never sends did_you_mean.
+        assert default.json() == replace(SEARCH_RESULT, did_you_mean=None).to_dict()
+        assert set(default.json()) == {"hits", "took_ms"}
         sent = backend.calls[-1][1]["request"]
         assert sent == SimilarRequest(path=_abs("opencode", "a.md"))
 

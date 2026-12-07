@@ -765,24 +765,38 @@
     });
   }
 
-  // A topic term searches its own module and week; a module the course
-  // filter does not list searches every module for that week.
+  // A topic term searches its own module and week.  A module the course
+  // filter does not list yet is added to it so the scope is kept.  The
+  // server's week filter covers weeks 1 to 99, so any other labelled week
+  // (such as week 0) is picked from the widest allowed slice by its module
+  // and week instead of being clamped to a neighbouring week.
   function searchTopic(term, module, week) {
-    var moduleKnown = courseModules().some(function (mod) {
-      return mod && mod.name === module;
-    });
+    var moduleSelect = byId("module-filter");
     var hasWeek = typeof week === "number" && isFinite(week);
+    var serverWeek = hasWeek && week >= 1 && week <= 99 && Math.floor(week) === week;
     byId("query").value = term;
-    byId("module-filter").value = moduleKnown ? module : "";
+    ensureOption(moduleSelect, module, displayModule(module) || module);
+    moduleSelect.value = module;
     renderWeekOptions();
     ["week-from", "week-to"].forEach(function (id) {
       var select = byId(id);
-      if (hasWeek) {
+      if (serverWeek) {
         ensureOption(select, String(week), "Week " + week);
       }
-      select.value = hasWeek ? String(week) : "";
+      select.value = serverWeek ? String(week) : "";
     });
     renderFilterCount();
+    if (hasWeek && !serverWeek) {
+      var limits = session.limits || {};
+      var perFile = Math.max(numberOr(limits.per_file_min, 1), Math.min(numberOr(limits.per_file_max, 10), 2));
+      runSearch({
+        supersede: true,
+        k: numberOr(limits.k_max, 50),
+        perFile: perFile,
+        spreadGroup: { module: module, week: week },
+      });
+      return;
+    }
     runSearch({ supersede: true });
   }
 

@@ -235,6 +235,7 @@ class SimilarRequest:
     since: str | None = None
     module: str | None = None
     week: str | None = None
+    material: str | None = None
 
 
 @dataclass(frozen=True)
@@ -243,19 +244,22 @@ class SearchResult:
 
     ``did_you_mean`` lists alternative spellings of the query, best first; it
     is empty unless a local search found no keyword match for the typed words.
+    ``None`` omits it from the wire, as for ``POST /api/similar``, which has no
+    typed words.
     """
 
     hits: tuple[HitDTO, ...]
     took_ms: float
     spread: tuple[dict[str, object], ...] | None = None
-    did_you_mean: tuple[str, ...] = ()
+    did_you_mean: tuple[str, ...] | None = ()
 
     def to_dict(self) -> dict[str, object]:
         payload: dict[str, object] = {
             "hits": [hit.to_dict() for hit in self.hits],
             "took_ms": self.took_ms,
-            "did_you_mean": list(self.did_you_mean),
         }
+        if self.did_you_mean is not None:
+            payload["did_you_mean"] = list(self.did_you_mean)
         if self.spread is not None:
             payload["spread"] = [dict(item) for item in self.spread]
         return payload
