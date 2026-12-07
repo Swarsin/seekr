@@ -13,6 +13,7 @@ in the index vocabulary and reports close spellings through
 
 from __future__ import annotations
 
+import itertools
 import logging
 import re
 import time
@@ -29,6 +30,8 @@ from .snippets import make_snippet
 _LOGGER = logging.getLogger(__name__)
 
 if TYPE_CHECKING:
+    from collections.abc import Iterable
+
     import numpy as np
 
     from .embed import Embedder
@@ -52,18 +55,27 @@ _TYPO_AUTO_MIN_LENGTH = 5
 _TYPO_TWO_EDIT_LENGTH = 8
 _TYPO_MIN_SHARED_PREFIX = 2
 _TYPO_MIN_STEM_LENGTH = 3
-# Hard bounds on the work done for one query: unknown words looked at, index
-# terms read, and per word the stems whose chunks are read, chunks read per
-# stem and spellings verified.
+# Hard bounds on the work one query may cause.  Only its first words are
+# looked up, and only so many unknown ones are respelt.
+_TYPO_MAX_QUERY_WORDS = 8
 _TYPO_MAX_WORDS = 3
+# The words being respelt share these out evenly: index terms read, stems
+# whose chunks are read, places looked at in the text of those chunks, written
+# words compared with the typed one, and spellings verified against the index.
 _TYPO_SCAN_LIMIT = 48
 _TYPO_SAMPLED_STEMS = 3
-_TYPO_STEM_SAMPLES = 4
+_TYPO_MAX_OCCURRENCES = 1536
+_TYPO_MAX_COMPARISONS = 48
 _TYPO_MAX_CANDIDATES = 12
-# A spelling is weighed by how many chunks match it, counted up to this many.
-# Spellings whose first matches coincide are forms of one word.
-_TYPO_FREQUENCY_PROBE = 16
+# Chunks read for each of those stems, and how much of each chunk's text.
+_TYPO_STEM_SAMPLES = 4
+_TYPO_CHUNK_CHARS = 4096
+# The chunks matching a spelling are listed up to this many.  Two spellings
+# are forms of one word only when both lists are complete and equal.
+_TYPO_FREQUENCY_PROBE = 64
 _MAX_SUGGESTIONS = 3
+_COMBINING_MARKS = "\u0300-\u036f"
+_INSIDE_WORD_RE = re.compile(rf"[\w{_COMBINING_MARKS}]")
 
 
 @dataclass(frozen=True)
@@ -315,7 +327,7 @@ def _edit_distance(left: str, right: str, limit: int) -> int:
 
 def _similar_stems(
     store: Store, word: str, max_edits: int, scan_limit: int
-) -> tuple[list[tuple[str, int, int, list[int]]], int]:
+) -> list[tuple[str, int, int, list[int]]]:
     """Find index terms that *word* may be a misspelling of.
 
     Index terms are stems, so each one is compared with the leading part of
@@ -324,8 +336,7 @@ def _similar_stems(
     terms sharing the longest prefix with *word* and stops after
     ``scan_limit`` terms.  Returns ``(stem, chunk_id, edits, cuts)`` entries,
     longest and closest first, where ``cuts`` are the lengths of the leading
-    parts of *word* that are ``edits`` away from the stem, and the number of
-    terms charged against the limit.
+    parts of *word* that are ``edits`` away from the stem.
     """
     found: list[tuple[int, int, str, int, list[int]]] = []
     used = 0
@@ -344,22 +355,56 @@ def _similar_stems(
                 cuts = [cut for cut, distance in distances.items() if distance == edits]
                 found.append((edits - len(stem), edits, stem, chunk_id, cuts))
     found.sort()
-    return [(stem, chunk_id, edits, cuts) for _, edits, stem, chunk_id, cuts in found], used
+    return [(stem, chunk_id, edits, cuts) for _, edits, stem, chunk_id, cuts in found]
+
+
+def _written_words(texts: Iterable[str], lead: str, limit: int) -> tuple[list[str], bool]:
+    """Return the distinct words starting with *lead* near the start of *texts*.
+
+    Words come back lower-cased and in reading order; ``lead`` is matched
+    without regard to diacritics.  Only the first characters of each text are
+    read and at most ``limit`` places are looked at.  The flag tells whether
+    that limit ended the search early.
+    """
+    marks = f"[{_COMBINING_MARKS}]*"
+    pattern = re.compile(
+        marks.join(re.escape(char) for char in lead) + rf"[\w{_COMBINING_MARKS}]*"
+    )
+    words: dict[str, None] = {}
+    for text in texts:
+        decomposed = unicodedata.normalize("NFD", text[:_TYPO_CHUNK_CHARS].lower())
+        clipped = len(text) > _TYPO_CHUNK_CHARS
+        for match in pattern.finditer(decomposed):
+            if limit <= 0:
+                return list(words), True
+            limit -= 1
+            start = match.start()
+            if start and _INSIDE_WORD_RE.match(decomposed, start - 1):
+                continue
+            if clipped and match.end() == len(decomposed):
+                continue
+            words[unicodedata.normalize("NFC", match.group())] = None
+    return list(words), False
 
 
 def _word_suggestions(
-    store: Store, word: str, scan_limit: int
-) -> tuple[list[tuple[str, int, bool]], int]:
+    store: Store, word: str, share: int
+) -> tuple[list[tuple[str, int, bool]], bool]:
     """Return ``(spelling, edits, attested)`` corrections of *word*, best first.
 
     Every spelling returned matches at least one indexed chunk.  ``attested``
     tells whether it was seen written that way; the others only share a stem
     with indexed words.  Among equally close spellings, attested ones and
-    those matching more chunks come first.  Spellings that match the same
-    chunks (inflections of one word) are reported once.
+    those matching more chunks come first.  Spellings proven to match exactly
+    the same chunks (inflections of one word) are reported once.
+
+    ``share`` is the number of words the query's work budget is split
+    between.  The flag tells whether the search for spellings as close as the
+    best one was complete; when the budget ended it early, a rival may be
+    missing.
     """
     max_edits = 2 if len(word) >= _TYPO_TWO_EDIT_LENGTH else 1
-    stems, used = _similar_stems(store, word, max_edits, scan_limit)
+    stems = _similar_stems(store, word, max_edits, _TYPO_SCAN_LIMIT // share)
 
     # spelling -> (edits, -evidence): longer stems and words explain more.
     candidates: dict[str, tuple[int, int]] = {}
@@ -379,36 +424,52 @@ def _word_suggestions(
     # few chunks holding the likeliest stems are compared as well.
     intact = [entry for entry in stems if entry[2] == 0][:1]
     altered = [entry for entry in stems if entry[2] > 0]
-    sampled = intact + altered[: _TYPO_SAMPLED_STEMS - len(intact)]
-    sample_ids = {chunk_id for _, chunk_id, _, _ in sampled}
-    for stem, _, _, _ in sampled:
-        sample_ids.update(store.first_matches(f'"{stem}"', _TYPO_STEM_SAMPLES))
-    written: set[str] = set()
-    lead = word[:_TYPO_MIN_SHARED_PREFIX]
-    for chunk in store.fetch_chunks(sorted(sample_ids)).values():
-        for token in set(_TOKEN_RE.findall(chunk.text.lower())) - written:
-            written.add(token)
-            if not token.isalpha() or abs(len(token) - len(word)) > max_edits:
-                continue
-            folded = _fold(token)
-            if folded.startswith(lead):
-                edits = _edit_distance(folded, word, max_edits)
-                if 0 < edits <= max_edits:
-                    offer(token, edits, len(token))
+    sample_ids: dict[int, None] = {}
+    for stem, chunk_id, _, _ in (intact + altered)[: max(1, _TYPO_SAMPLED_STEMS // share)]:
+        sample_ids[chunk_id] = None
+        sample_ids.update(dict.fromkeys(store.first_matches(f'"{stem}"', _TYPO_STEM_SAMPLES)))
+    chunks = store.fetch_chunks(list(sample_ids))
+    written, cut_short = _written_words(
+        (chunks[chunk_id].text for chunk_id in sample_ids if chunk_id in chunks),
+        word[:_TYPO_MIN_SHARED_PREFIX],
+        _TYPO_MAX_OCCURRENCES // share,
+    )
+    comparisons = _TYPO_MAX_COMPARISONS // share
+    for token in written:
+        folded = token if token.isascii() else _fold(token)
+        if not folded.isalpha() or abs(len(folded) - len(word)) > max_edits:
+            continue
+        if comparisons <= 0:
+            cut_short = True
+            break
+        comparisons -= 1
+        edits = _edit_distance(folded, word, max_edits)
+        if 0 < edits <= max_edits:
+            offer(token, edits, len(folded))
 
-    families: dict[tuple[int, ...], tuple[int, bool, int, str]] = {}
     ordered = sorted(candidates, key=lambda spelling: (candidates[spelling], spelling))
-    for spelling in ordered[:_TYPO_MAX_CANDIDATES]:
-        matches = tuple(store.first_matches(f'"{spelling}"', _TYPO_FREQUENCY_PROBE))
-        if matches and matches not in families:
-            families[matches] = (
-                candidates[spelling][0],
-                spelling not in written,
-                -len(matches),
-                spelling,
+    probes = _TYPO_MAX_CANDIDATES // share
+    seen = set(written)
+    verified: list[tuple[int, bool, int, str, tuple[int, ...]]] = []
+    for spelling in ordered[:probes]:
+        matches = tuple(store.first_matches(f'"{spelling}"', _TYPO_FREQUENCY_PROBE + 1))
+        if matches:
+            verified.append(
+                (candidates[spelling][0], spelling not in seen, -len(matches), spelling, matches)
             )
-    ranked = sorted(families.values())
-    return [(spelling, edits, not unseen) for edits, unseen, _, spelling in ranked], used
+    verified.sort()
+
+    options: list[tuple[str, int, bool]] = []
+    families: set[tuple[int, ...]] = set()
+    for edits, unseen, _, spelling, matches in verified:
+        if len(matches) <= _TYPO_FREQUENCY_PROBE:
+            if matches in families:
+                continue
+            families.add(matches)
+        options.append((spelling, edits, not unseen))
+    if options and len(ordered) > probes and candidates[ordered[probes]][0] <= options[0][1]:
+        cut_short = True
+    return options, not cut_short
 
 
 def _spelling_suggestions(store: Store, query: str) -> tuple[tuple[str, ...], str | None]:
@@ -424,50 +485,52 @@ def _spelling_suggestions(store: Store, query: str) -> tuple[tuple[str, ...], st
     ):
         return (), None
 
-    replaced: list[tuple[re.Match[str], list[tuple[str, int, bool]]]] = []
-    unknown = 0
-    used = 0
-    for match in _TOKEN_RE.finditer(query):
+    unknown: list[re.Match[str]] = []
+    for match in itertools.islice(_TOKEN_RE.finditer(query), _TYPO_MAX_QUERY_WORDS):
+        if len(unknown) >= _TYPO_MAX_WORDS:
+            break
         word = _fold(match.group())
         if len(word) < _TYPO_MIN_LENGTH or not word.isalpha():
             continue
-        if store.first_matches(f'"{match.group()}"', 1):
-            continue
-        unknown += 1
-        if unknown > _TYPO_MAX_WORDS or used >= _TYPO_SCAN_LIMIT:
-            break
-        options, scanned = _word_suggestions(store, word, _TYPO_SCAN_LIMIT - used)
-        used += scanned
+        if not store.first_matches(f'"{match.group()}"', 1):
+            unknown.append(match)
+
+    replaced: list[tuple[re.Match[str], list[tuple[str, int, bool]], bool]] = []
+    for match in unknown:
+        options, complete = _word_suggestions(store, _fold(match.group()), len(unknown))
         if options:
-            replaced.append((match, options))
+            replaced.append((match, options, complete))
     if not replaced:
         return (), None
 
     def respell(choices: list[str]) -> str:
         parts: list[str] = []
         position = 0
-        for (match, _), choice in zip(replaced, choices):
+        for (match, _, _), choice in zip(replaced, choices):
             parts.append(query[position : match.start()])
             parts.append(choice)
             position = match.end()
         parts.append(query[position:])
         return "".join(parts)
 
-    def unambiguous(word: str, options: list[tuple[str, int, bool]]) -> bool:
+    def unambiguous(word: str, options: list[tuple[str, int, bool]], complete: bool) -> bool:
         _, edits, attested = options[0]
         rivals = [option for option in options[1:] if option[1] == edits]
         return (
-            attested
+            complete
+            and attested
             and edits == 1
             and not rivals
             and len(word) >= _TYPO_AUTO_MIN_LENGTH
         )
 
-    best = respell([options[0][0] for _, options in replaced])
+    best = respell([options[0][0] for _, options, _ in replaced])
     suggestions = [best]
     if len(replaced) == 1:
         suggestions = [respell([spelling]) for spelling, _, _ in replaced[0][1]]
-    safe = all(unambiguous(match.group(), options) for match, options in replaced)
+    safe = all(
+        unambiguous(match.group(), options, complete) for match, options, complete in replaced
+    )
     return tuple(suggestions[:_MAX_SUGGESTIONS]), best if safe else None
 
 

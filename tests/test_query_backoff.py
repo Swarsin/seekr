@@ -1,11 +1,12 @@
 """Tests for keyword query backoff and typo-tolerant query handling.
 
-Keyword retrieval prefers chunks containing every content term, then backs off
-to any-term matching while keeping BM25 order.  Terms that FTS5 scores at zero
-(present in at least half of all chunks) and plain function words are kept out
-of candidate generation so long conversational queries do not walk the largest
-posting lists.  When a keyword query matches nothing, the searcher looks for a
-close spelling in the index vocabulary.
+Keyword retrieval answers in tiers, each in BM25 order: chunks containing
+every content term, then chunks containing any weighted content term.  Chunks
+that match only function words or terms FTS5 scores at zero (present in at
+least half of all chunks) fill leftover slots from a bounded read, so long
+conversational queries never rank the largest posting lists.  When a keyword
+query matches nothing, the searcher looks for a close spelling in the index
+vocabulary.
 
 Everything here runs on the stdlib SQLite FTS5 build with a stand-in vector
 table, except the hybrid test, which needs numpy and sqlite-vec.
@@ -24,6 +25,7 @@ from pathlib import Path
 from typing import Any
 from unittest import mock
 
+import seekr.search as search_module
 from _platform import use_posix_stored_paths
 from seekr.models import ChunkSpec, Hit, HitExplain, text_sha
 from seekr.search import Searcher, SearchOutcome, fts_query
@@ -158,6 +160,22 @@ class _RecordingConnection:
             if "bm25(chunks_fts)" in sql and "ORDER BY" in sql
         ]
 
+    def counted_matches(self) -> list[str]:
+        """Return the MATCH expression of every match-counting statement."""
+        return [
+            str(parameters[0])
+            for sql, parameters in self.statements
+            if "count(*)" in sql and "MATCH" in sql
+        ]
+
+    def exact_counts(self) -> list[str]:
+        """Return the MATCH expression of every count that can reach half the index."""
+        return [
+            str(parameters[0])
+            for sql, parameters in self.statements
+            if "count(*)" in sql and "MATCH" in sql and "rowid <=" not in sql
+        ]
+
 
 @unittest.skipUnless(_HAS_FTS5, "SQLite was not built with FTS5")
 class _FtsStoreTestCase(unittest.TestCase):
@@ -203,6 +221,13 @@ class _FtsStoreTestCase(unittest.TestCase):
         """Rank ``match_query`` with one unmodified FTS5 statement."""
         rows = self.store._conn.execute(_PLAIN_RANKED_SQL, (match_query, limit))
         return [(int(chunk_id), float(score)) for chunk_id, score in rows]
+
+    def _tiers(self, strict_query: str, any_query: str) -> list[tuple[int, float]]:
+        """All-term matches in BM25 order, then the other matches in BM25 order."""
+        strict = self.plain(strict_query, 5000)
+        strict_ids = {chunk_id for chunk_id, _ in strict}
+        partial = [pair for pair in self.plain(any_query, 5000) if pair[0] not in strict_ids]
+        return strict + partial
 
     def record(self) -> _RecordingConnection:
         recording = _RecordingConnection(self.store._conn)
@@ -261,7 +286,7 @@ class AllTermPreferenceTests(_FtsStoreTestCase):
         self.assertEqual(sum("only" in text for text in texts), 3)
         self.assertEqual(sum("single" in text for text in texts), 2)
 
-    def test_backoff_is_deduplicated_and_keeps_bm25_order(self) -> None:
+    def test_backoff_is_deduplicated_and_keeps_each_tier_in_bm25_order(self) -> None:
         self._add_alpha_beta_corpus()
         match_query = fts_query("alpha beta")
 
@@ -269,24 +294,33 @@ class AllTermPreferenceTests(_FtsStoreTestCase):
 
         ids = [chunk_id for chunk_id, _ in hits]
         self.assertEqual(len(ids), len(set(ids)))
-        self.assertEqual(hits, sorted(hits, key=lambda pair: (pair[1], pair[0])))
-        self.assertEqual(hits, self.plain(match_query, 50))
+        self.assertEqual(hits, self._tiers('"alpha" AND "beta"', match_query))
+        for tier in (hits[:4], hits[4:]):
+            self.assertEqual(tier, sorted(tier, key=lambda pair: (pair[1], pair[0])))
+        self.assertTrue(all("both" in text for text in self.texts(hits[:4])))
 
-    def test_backoff_respects_a_limit_between_the_two_tiers(self) -> None:
+    def test_partial_matches_never_displace_all_term_matches(self) -> None:
         self._add_alpha_beta_corpus()
         match_query = fts_query("alpha beta")
+        tiers = self._tiers('"alpha" AND "beta"', match_query)
 
-        hits = self.store.keyword_search(match_query, 6)
+        # Premise: plain any-term BM25 would fill six slots without all four
+        # all-term chunks.
+        plain_texts = self.texts(self.plain(match_query, 6))
+        self.assertLess(sum("both" in text for text in plain_texts), 4)
 
-        self.assertEqual(hits, self.plain(match_query, 6))
+        for limit in range(1, len(tiers) + 2):
+            with self.subTest(limit=limit):
+                hits = self.store.keyword_search(match_query, limit)
+                self.assertEqual(hits, tiers[:limit])
 
-    def test_repeated_query_terms_keep_their_plain_ranking(self) -> None:
+    def test_repeated_query_terms_keep_their_plain_scores(self) -> None:
         self._add_alpha_beta_corpus()
         match_query = fts_query("alpha beta alpha")
 
         hits = self.store.keyword_search(match_query, 50)
 
-        self.assertEqual(hits, self.plain(match_query, 50))
+        self.assertEqual(hits, self._tiers('"alpha" AND "beta" AND "alpha"', match_query))
 
     def test_single_term_query_is_one_exact_statement(self) -> None:
         self._add_alpha_beta_corpus()
@@ -351,7 +385,7 @@ class AllTermPreferenceTests(_FtsStoreTestCase):
 
 
 class ContentTermTests(_FtsStoreTestCase):
-    def test_zero_weight_terms_are_not_ranked_when_content_fills_the_limit(self) -> None:
+    def test_zero_weight_terms_are_left_out_of_any_term_ranking(self) -> None:
         for index in range(6):
             self.add(f"common needle haystack both{index}")
         for index in range(6):
@@ -369,8 +403,40 @@ class ContentTermTests(_FtsStoreTestCase):
             self.assertTrue(math.isclose(score, plain_score, abs_tol=1e-4))
         self.assertEqual(
             recording.ranked_matches(),
-            ['"needle" AND "haystack"', '"needle" OR "haystack"'],
+            ['"common" AND "needle" AND "haystack"', '"needle" OR "haystack"'],
         )
+
+    def test_a_frequent_term_stays_in_the_all_term_tier(self) -> None:
+        padding = " ".join(f"pad{index}" for index in range(40))
+        self.add(f"alpha beta exact {padding}")
+        self.add("beta beta beta alone")
+        for index in range(10):
+            self.add(f"alpha frequent passage{index}")
+        match_query = fts_query("alpha beta")
+
+        # Premise: alpha is in most chunks, so plain BM25 ignores it and
+        # prefers the chunk without it.
+        self.assertIn("alone", self.texts(self.plain(match_query, 1))[0])
+        recording = self.record()
+
+        hits = self.store.keyword_search(match_query, 1)
+
+        self.assertIn("alpha beta exact", self.texts(hits)[0])
+        self.assertEqual(recording.ranked_matches(), ['"alpha" AND "beta"'])
+        self.assertEqual(recording.counted_matches(), [])
+
+    def test_frequent_terms_are_counted_only_when_backing_off(self) -> None:
+        self.add("alpha beta exact")
+        self.add("beta beta beta alone")
+        for index in range(10):
+            self.add(f"alpha frequent passage{index}")
+        recording = self.record()
+
+        hits = self.store.keyword_search(fts_query("alpha beta"), 2)
+
+        self.assertEqual(self.texts(hits), ["alpha beta exact", "beta beta beta alone"])
+        self.assertEqual(recording.ranked_matches(), ['"alpha" AND "beta"', '"beta"'])
+        self.assertEqual(recording.counted_matches(), ['"alpha"', '"beta"'])
 
     def test_zero_weight_only_matches_still_fill_remaining_slots(self) -> None:
         for index in range(3):
@@ -419,7 +485,79 @@ class ContentTermTests(_FtsStoreTestCase):
             sorted(f"gradient descent topic{index} {padding}" for index in range(3)),
         )
 
-    def test_function_words_rejoin_the_query_when_content_is_scarce(self) -> None:
+    def _add_large_corpus(self, extra: dict[str, Any]) -> None:
+        """Add 1,200 chunks; ``extra`` maps a word to the chunk numbers holding it."""
+        texts = []
+        for index in range(1200):
+            words = [f"filler{index}"]
+            words.extend(word for word, where in extra.items() if where(index))
+            texts.append(" ".join(words))
+        self.add(*texts)
+
+    def test_mid_frequency_terms_are_screened_instead_of_counted(self) -> None:
+        self._add_large_corpus(
+            {
+                "often": lambda index: index % 5 == 0,
+                "mostly": lambda index: index % 3 != 0,
+                "needle": lambda index: index in (10, 500, 900),
+            }
+        )
+        match_query = fts_query("often mostly needle")
+        tiers = self._tiers('"often" AND "mostly" AND "needle"', match_query)
+        recording = self.record()
+
+        hits = self.store.keyword_search(match_query, 20)
+
+        self.assertEqual([chunk_id for chunk_id, _ in hits], [c for c, _ in tiers[:20]])
+        self.assertEqual(
+            recording.ranked_matches(),
+            ['"often" AND "mostly" AND "needle"', '"often" OR "needle"'],
+        )
+        # Only the term that is dense at the start of the index is counted to
+        # the halfway mark; the others are settled by a bounded look.
+        self.assertEqual(recording.exact_counts(), ['"mostly"'])
+        self.assertEqual(
+            recording.counted_matches(), ['"often"', '"mostly"', '"mostly"', '"needle"']
+        )
+
+    def test_a_term_dense_only_at_the_start_keeps_its_weight(self) -> None:
+        self._add_large_corpus(
+            {
+                "early": lambda index: index < 300,
+                "needle": lambda index: index in (10, 500, 900),
+            }
+        )
+        match_query = fts_query("early needle")
+        tiers = self._tiers('"early" AND "needle"', match_query)
+        recording = self.record()
+
+        hits = self.store.keyword_search(match_query, 20)
+
+        self.assertEqual(hits, tiers[:20])
+        self.assertEqual(recording.exact_counts(), ['"early"'])
+        self.assertEqual(
+            recording.ranked_matches(), ['"early" AND "needle"', '"early" OR "needle"']
+        )
+
+    def test_a_frequent_term_sparse_at_the_start_is_still_ranked_exactly(self) -> None:
+        self._add_large_corpus(
+            {
+                "late": lambda index: index >= 420,
+                "needle": lambda index: index in (10, 500, 900),
+            }
+        )
+        match_query = fts_query("late needle")
+        tiers = self._tiers('"late" AND "needle"', match_query)
+        recording = self.record()
+
+        hits = self.store.keyword_search(match_query, 20)
+
+        # Premise: the term is in most chunks, just not in the oldest ones.
+        self.assertGreater(len(self.plain('"late"', 5000)), 600)
+        self.assertEqual(hits, tiers[:20])
+        self.assertEqual(recording.exact_counts(), [])
+
+    def test_function_word_matches_fill_slots_after_content_matches(self) -> None:
         padding = " ".join(f"pad{index}" for index in range(40))
         for index in range(3):
             self.add(f"gradient descent topic{index} {padding}")
@@ -427,10 +565,52 @@ class ContentTermTests(_FtsStoreTestCase):
         self.add_noise(14)
         match_query = fts_query("What is the gradient descent?")
 
+        # Premise: the plain any-term ranking is led by the function-word chunk.
+        self.assertIn("weather", self.texts(self.plain(match_query, 50))[0])
+
         hits = self.store.keyword_search(match_query, 50)
 
-        self.assertEqual(hits, self.plain(match_query, 50))
-        self.assertIn("what what what is is the weather", self.texts(hits))
+        self.assertEqual(hits[:3], self.plain('"gradient" AND "descent"', 3))
+        self.assertEqual(self.texts(hits[3:]), ["what what what is is the weather"])
+
+    def test_a_conversational_miss_never_ranks_or_counts_function_words(self) -> None:
+        self.add("how do i do it my way")
+        self.add("my my my oh my")
+        self.add("gradient descent")
+        self.add_noise(14)
+        match_query = fts_query("How do I fix my zzzqx?")
+        expected = self.plain('"How" OR "do" OR "I" OR "my"', 50)
+        recording = self.record()
+
+        hits = self.store.keyword_search(match_query, 50)
+
+        self.assertEqual(hits, expected)
+        self.assertEqual(len(hits), 2)
+        self.assertEqual(
+            recording.ranked_matches(), ['"fix" AND "zzzqx"', '"fix" OR "zzzqx"']
+        )
+        self.assertEqual(recording.counted_matches(), ['"fix"', '"zzzqx"'])
+        self.assertEqual(len(recording.statements), 6)
+
+    def test_function_word_filler_is_a_bounded_read(self) -> None:
+        for index in range(40):
+            self.add(f"what is it note{index}")
+        self.add("recursion explained")
+        self.add_noise(60)
+        match_query = fts_query("what is recursion")
+        recording = self.record()
+
+        hits = self.store.keyword_search(match_query, 5)
+
+        self.assertEqual(self.texts(hits)[0], "recursion explained")
+        self.assertEqual(len(hits), 5)
+        self.assertEqual(recording.ranked_matches(), ['"recursion"'])
+        filler = [
+            (sql, parameters)
+            for sql, parameters in recording.statements
+            if "bm25(chunks_fts)" in sql and "ORDER BY" not in sql
+        ]
+        self.assertEqual([parameters for _, parameters in filler], [('"what" OR "is"', 6)])
 
     def test_a_lone_content_term_is_ranked_without_the_function_words(self) -> None:
         padding = " ".join(f"pad{index}" for index in range(40))
@@ -447,22 +627,41 @@ class ContentTermTests(_FtsStoreTestCase):
 
         self.assertEqual(hits, self.plain('"recursion"', 3))
 
-    def test_function_word_only_queries_are_searched_as_written(self) -> None:
+    def test_function_word_only_queries_rank_only_their_all_term_matches(self) -> None:
+        self.add("what is it")
+        self.add("it is what it is")
+        self.add("what a day")
+        self.add("is that so")
+        self.add("gradient descent")
+        self.add_noise(12)
+        match_query = fts_query("what is it")
+        strict = self.plain('"what" AND "is" AND "it"', 50)
+        recording = self.record()
+
+        hits = self.store.keyword_search(match_query, 50)
+
+        self.assertEqual(len(strict), 2)
+        self.assertEqual(hits[:2], strict)
+        self.assertEqual(sorted(self.texts(hits[2:])), ["is that so", "what a day"])
+        self.assertEqual(recording.ranked_matches(), ['"what" AND "is" AND "it"'])
+        self.assertEqual(recording.counted_matches(), [])
+
+    def test_function_word_only_queries_without_matches_return_nothing(self) -> None:
+        self.add("gradient descent")
+        self.add_noise(12)
+
+        self.assertEqual(self.store.keyword_search(fts_query("who are you"), 50), [])
+
+    def test_content_matches_lead_function_word_matches(self) -> None:
         self.add("what is it")
         self.add("it is what it is")
         self.add("gradient descent")
         self.add_noise(12)
 
-        for raw in ("what is it", "who are you", "what is gradient"):
-            with self.subTest(raw=raw):
-                match_query = fts_query(raw)
-                self.assertEqual(
-                    self.store.keyword_search(match_query, 50),
-                    self.plain(match_query, 50),
-                )
+        hits = self.store.keyword_search(fts_query("what is gradient"), 50)
+
         self.assertEqual(
-            self.texts(self.store.keyword_search(fts_query("what is it"), 2)),
-            self.texts(self.plain('"what" AND "is" AND "it"', 2)),
+            self.texts(hits), ["gradient descent", "what is it", "it is what it is"]
         )
 
 
@@ -615,6 +814,57 @@ class TypoSuggestionTests(_FtsStoreTestCase):
         self.assertEqual(outcome.did_you_mean, ("parsing", "parking"))
         self.assertIsNone(outcome.corrected_query)
 
+    def test_spellings_sharing_their_first_matches_stay_distinct(self) -> None:
+        # Both words of a pair are in the same leading chunks; only the later
+        # chunks tell them apart.
+        for index in range(20):
+            self.add(f"mortal mortar shared{index}")
+        for index in range(3):
+            self.add(f"mortar brick{index}")
+        for index in range(70):
+            self.add(f"cancel cancer shared{index}")
+        for index in range(3):
+            self.add(f"cancer ward{index}")
+
+        for typed, spellings in (
+            ("mortas", ["mortal", "mortar"]),
+            ("cancet", ["cancel", "cancer"]),
+        ):
+            with self.subTest(typed=typed):
+                outcome = self.outcome(typed)
+                self.assertEqual(outcome.hits, [])
+                self.assertEqual(sorted(outcome.did_you_mean), spellings)
+                self.assertIsNone(outcome.corrected_query)
+
+    def test_forms_of_one_word_matching_the_same_chunks_are_one_suggestion(self) -> None:
+        self.add("She walks home.", "They walked far.")
+
+        outcome = self.outcome("walkd")
+
+        self.assertEqual(outcome.did_you_mean, ("walked",))
+        self.assertEqual(outcome.corrected_query, "walked")
+        self.assertEqual(len(outcome.hits), 2)
+
+    def test_spellings_are_only_merged_when_all_their_matches_are_known(self) -> None:
+        for index in range(35):
+            self.add(f"walks note{index}", f"walked note{index}")
+
+        outcome = self.outcome("walkd")
+
+        self.assertEqual(outcome.hits, [])
+        self.assertEqual(sorted(outcome.did_you_mean), ["walked", "walks"])
+        self.assertIsNone(outcome.corrected_query)
+
+    def test_accented_words_are_suggested_as_written(self) -> None:
+        self.add("Le résumé de l'école est prêt.")
+
+        for typed, intended in (("resune", "résumé"), ("ecolr", "école")):
+            with self.subTest(typed=typed):
+                outcome = self.outcome(typed)
+                self.assertEqual(outcome.did_you_mean, (intended,))
+                self.assertEqual(outcome.corrected_query, intended)
+                self.assertEqual(len(outcome.hits), 1)
+
     def test_filters_that_exclude_a_known_word_do_not_trigger_suggestions(self) -> None:
         outcome = self.outcome("gradient", path_prefix="/elsewhere")
 
@@ -676,6 +926,77 @@ class TypoSuggestionTests(_FtsStoreTestCase):
         self.assertTrue(calls)
         self.assertLessEqual(sum(calls), 64)
         self.assertLessEqual(len(calls), 64)
+
+    def _counting(self, target: Any, name: str) -> list[tuple[tuple[Any, ...], Any]]:
+        """Record the arguments and result of every call to ``target.name``."""
+        calls: list[tuple[tuple[Any, ...], Any]] = []
+        original = getattr(target, name)
+
+        def counting(*args: Any, **kwargs: Any) -> Any:
+            result = original(*args, **kwargs)
+            calls.append((args, result))
+            return result
+
+        patcher = mock.patch.object(target, name, counting)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        return calls
+
+    def test_long_chunks_do_not_add_to_the_work_of_a_suggestion(self) -> None:
+        # Five chunks of 301 words, nearly all of them close to the typed word.
+        letters = "abcdefghijklmnopqrstuvwxyz"
+        for letter in letters[:5]:
+            close = [f"gradi{letter}{first}{second}" for first in letters for second in letters]
+            self.add(" ".join(["gradient", *close[:300]]))
+        compared = self._counting(search_module, "_edit_distance")
+        fetched = self._counting(self.store, "fetch_chunks")
+        probed = self._counting(self.store, "first_matches")
+
+        outcome = self.outcome("gradiant")
+
+        self.assertLessEqual(len(compared), 48)
+        self.assertLessEqual(max(len(chunks) for _, chunks in fetched), 15)
+        self.assertLessEqual(len(probed), 20)
+        # The closest frequent word still leads, but with so many words one
+        # edit away nothing is applied.
+        self.assertEqual(outcome.did_you_mean[:1], ("gradient",))
+        self.assertIsNone(outcome.corrected_query)
+        self.assertEqual(outcome.hits, [])
+
+    def test_only_the_start_of_a_very_long_chunk_is_read(self) -> None:
+        self.add("stuffing " * 600 + "parsing")
+
+        outcome = self.outcome("parxing")
+
+        # The word is past the part that is read, so it is only inferred from
+        # its stem and never applied.
+        self.assertEqual(outcome.did_you_mean, ("parsing",))
+        self.assertIsNone(outcome.corrected_query)
+
+    def test_long_queries_are_only_looked_up_so_far(self) -> None:
+        probed = self._counting(self.store, "first_matches")
+
+        outcome = self.outcome("gradient " * 40, path_prefix="/elsewhere")
+
+        self.assertEqual(outcome.hits, [])
+        self.assertEqual(outcome.did_you_mean, ())
+        self.assertLessEqual(len(probed), 8)
+
+    def test_every_unknown_word_gets_a_share_of_the_work(self) -> None:
+        # The first word alone could use up the whole vocabulary scan.
+        self.add(" ".join(f"zzterm{index:04d}" for index in range(600)))
+        scanned = self._counting(self.store, "index_terms")
+        compared = self._counting(search_module, "_edit_distance")
+        probed = self._counting(self.store, "first_matches")
+
+        outcome = self.outcome("zztermination gradiant theroy")
+
+        self.assertEqual(outcome.did_you_mean, ("zztermination gradient theory",))
+        self.assertEqual(outcome.corrected_query, "zztermination gradient theory")
+        self.assertTrue(outcome.hits)
+        self.assertLessEqual(sum(len(terms) for _, terms in scanned), 48)
+        self.assertLessEqual(len(compared), 48)
+        self.assertLessEqual(len(probed), 24)
 
     def test_index_terms_lists_distinct_terms_by_prefix(self) -> None:
         terms = self.store.index_terms("grad", 10)

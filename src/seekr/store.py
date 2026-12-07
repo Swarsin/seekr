@@ -52,6 +52,13 @@ _FUNCTION_WORDS = frozenset(
 _MATCH_COUNT_SQL = (
     "SELECT count(*) FROM (SELECT 1 FROM chunks_fts WHERE chunks_fts MATCH ? LIMIT ?)"
 )
+# Counting a frequent term to the halfway mark reads half of the index.  On a
+# large index a term is first counted among the oldest chunks only, and the
+# long count is kept for terms that are dense there.
+_SCREEN_CHUNKS = 512
+_SCREEN_DENSE_SHARE = 0.4
+_SCREEN_END_SQL = "SELECT id FROM chunks ORDER BY id LIMIT 1 OFFSET ?"
+_SCREEN_COUNT_SQL = "SELECT count(*) FROM chunks_fts WHERE chunks_fts MATCH ? AND rowid <= ?"
 # A connection-local view of the FTS index terms.  It lives in the temp schema,
 # so creating it never writes to the index database.
 _TERM_INDEX_SQL = (
@@ -1245,9 +1252,9 @@ class Store:
         filtered afterwards.
 
         A query made only of quoted words joined by ``OR`` is answered in
-        tiers: chunks containing every content term come first, and any-term
-        matching is used only when those do not fill ``limit``.  Any other
-        MATCH expression runs exactly as written.
+        tiers: chunks containing every content term come first, in BM25 order,
+        and any-term matches only fill the slots those leave.  Any other MATCH
+        expression runs exactly as written.
         """
         if limit <= 0 or not isinstance(match_query, str) or not match_query.strip():
             return []
@@ -1320,17 +1327,28 @@ class Store:
         FTS5 clamps the BM25 inverse document frequency of such a term to
         ``1e-6``, so it cannot change a ranking.  Counting stops at the
         halfway mark, which costs far less than ranking the same posting list.
+        A term that is sparse among the oldest chunks of a large index is not
+        counted at all: it keeps its weight, which is always exact.
         """
         total = int(conn.execute("SELECT count(*) FROM chunks").fetchone()[0])
         half = (total + 1) // 2
         zero_weight: set[str] = set()
         if half <= 0:
             return zero_weight
+        screen_end: int | None = None
+        if half > _SCREEN_CHUNKS:
+            row = conn.execute(_SCREEN_END_SQL, (_SCREEN_CHUNKS - 1,)).fetchone()
+            screen_end = int(row[0])
         for term in dict.fromkeys(terms):
             key = term.lower()
             if key in zero_weight:
                 continue
-            row = conn.execute(_MATCH_COUNT_SQL, (f'"{term}"', half)).fetchone()
+            phrase = f'"{term}"'
+            if screen_end is not None:
+                row = conn.execute(_SCREEN_COUNT_SQL, (phrase, screen_end)).fetchone()
+                if int(row[0]) < _SCREEN_CHUNKS * _SCREEN_DENSE_SHARE:
+                    continue
+            row = conn.execute(_MATCH_COUNT_SQL, (phrase, half)).fetchone()
             if int(row[0]) >= half:
                 zero_weight.add(key)
         return zero_weight
@@ -1343,57 +1361,63 @@ class Store:
         clause: str,
         filter_params: tuple[object, ...],
     ) -> list[tuple[int, float]]:
-        """Answer an any-term query from the narrowest tier that fills ``limit``.
+        """Answer an any-term query tier by tier until ``limit`` rows are found.
 
-        Each tier is ranked by BM25 and contains the one before it: chunks
-        with every content term, chunks with any content term, then the same
-        with function words added back.  Zero-weight terms are left out of
-        ranking because they only make it slower; chunks that match nothing
-        else are appended, unranked, when slots remain.
+        A later tier only fills the slots the earlier ones left and never
+        displaces their rows:
+
+        1. chunks with every content term, in BM25 order;
+        2. chunks with any weighted content term, in BM25 order;
+        3. chunks that match only function words or zero-weight terms.
+
+        Function words count as content when the query has nothing else.
+        The last tier is never ranked as a whole: a bounded number of rows is
+        read in index order and sorted by BM25, because those posting lists
+        are the largest in the index and say the least about a chunk.
         """
-
-        def ranked(group: list[str], operator: str) -> list[tuple[int, float]]:
-            return self._ranked_matches(
-                conn, _join_terms(group, operator), limit, clause, filter_params
+        content = [term for term in terms if term.lower() not in _FUNCTION_WORDS]
+        strict = content or terms
+        rows: list[tuple[int, float]] = []
+        if len(_distinct(strict)) >= 2:
+            rows = self._ranked_matches(
+                conn, _join_terms(strict, "AND"), limit, clause, filter_params
             )
-
-        content = [term for term in terms if term.lower() not in _FUNCTION_WORDS] or terms
-        zero_weight = self._zero_weight_terms(conn, content)
-        scored = [term for term in content if term.lower() not in zero_weight] or content
-        if len(_distinct(scored)) >= 2:
-            rows = ranked(scored, "AND")
             if len(rows) >= limit:
                 return rows
-        rows = ranked(scored, "OR")
-        if len(rows) < limit and len(content) < len(terms):
-            zero_weight |= self._zero_weight_terms(
-                conn, (term for term in terms if term.lower() in _FUNCTION_WORDS)
+        found = {chunk_id for chunk_id, _ in rows}
+
+        def fill(tier: Iterable[tuple[int, float]]) -> bool:
+            """Append the unseen rows of *tier*; return whether ``limit`` is met."""
+            for chunk_id, score in tier:
+                if len(rows) >= limit:
+                    break
+                if chunk_id not in found:
+                    found.add(chunk_id)
+                    rows.append((chunk_id, score))
+            return len(rows) >= limit
+
+        zero_weight = self._zero_weight_terms(conn, content) if content else set()
+        weighted = [term for term in content if term.lower() not in zero_weight]
+        if weighted and fill(
+            self._ranked_matches(
+                conn, _join_terms(weighted, "OR"), limit, clause, filter_params
             )
-            wider = [term for term in terms if term.lower() not in zero_weight] or terms
-            if _distinct(wider) != _distinct(scored):
-                scored = wider
-                rows = ranked(scored, "OR")
-        if len(rows) >= limit:
+        ):
             return rows
 
-        scored_keys = _distinct(scored)
-        unscored = [term for term in dict.fromkeys(terms) if term.lower() not in scored_keys]
-        if not unscored:
-            return rows
-        found = {chunk_id for chunk_id, _ in rows}
-        extra = self._ranked_matches(
-            conn,
-            _join_terms(unscored, "OR"),
-            limit + len(found),
-            clause,
-            filter_params,
-            ordered=False,
-        )
-        filler = sorted(
-            (pair for pair in extra if pair[0] not in found),
-            key=lambda pair: (pair[1], pair[0]),
-        )
-        return (rows + filler)[:limit]
+        weighted_keys = _distinct(weighted)
+        rest = [term for term in dict.fromkeys(terms) if term.lower() not in weighted_keys]
+        if rest:
+            sample = self._ranked_matches(
+                conn,
+                _join_terms(rest, "OR"),
+                limit + len(found),
+                clause,
+                filter_params,
+                ordered=False,
+            )
+            fill(sorted(sample, key=lambda pair: (pair[1], pair[0])))
+        return rows
 
     def first_matches(self, match_query: str, limit: int) -> list[int]:
         """Return the ids of the first ``limit`` chunks matching ``match_query``.
