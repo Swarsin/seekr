@@ -30,7 +30,7 @@ from .snippets import make_snippet
 _LOGGER = logging.getLogger(__name__)
 
 if TYPE_CHECKING:
-    from collections.abc import Iterable
+    from collections.abc import Callable, Iterable
 
     import numpy as np
 
@@ -47,6 +47,10 @@ _CANDIDATES_PER_K = 5
 # One candidate request per retriever.  Path scoping happens inside the
 # retrievers before this limit is applied, so no global-depth growth is needed.
 _RERANK_CANDIDATES = 30
+# A ``path_filter`` is the one filter the retrievers cannot apply themselves.
+# Candidates it rejects use up the request, so the request grows by this
+# factor until the accepted ones decide the hits or the index is exhausted.
+_FILTER_CANDIDATE_GROWTH = 4
 
 # Spelling suggestions.  Short words have too many one-edit neighbours to be
 # worth guessing at, and only long words are allowed a second edit.  A token
@@ -589,8 +593,9 @@ def _ranked_candidates(
     ``keyword_pairs`` is the keyword retriever's answer (empty in vector
     mode).  Document filters (``path_prefix``, ``kind``, ``since_mtime_ns``,
     ``module``, ``week_range``) are forwarded to the store retrievers, which
-    apply them before their limit.  The Searcher therefore never re-scopes or
-    grows a global candidate window.
+    apply them before their limit, so they never need a deeper request.  Only
+    a ``path_filter``, which the retrievers cannot apply, makes the Searcher
+    ask again with a larger ``limit``.
     """
     vector_pairs: list[tuple[int, float]] = []
 
@@ -654,6 +659,23 @@ def _cap_per_file(
         if k is not None and len(capped) >= k:
             break
     return capped
+
+
+def _decides_hits(
+    candidates: list[tuple[int, float]],
+    chunks: dict[int, ChunkRow],
+    k: int,
+    per_file: int,
+    rerank: bool,
+) -> bool:
+    """Return whether these candidates settle the hits, whatever ranks below them.
+
+    They do once the per-file cap already yields ``k`` hits.  Reranking
+    reorders its whole pool, so there the pool has to be full instead.
+    """
+    if rerank:
+        return len(candidates) >= _RERANK_CANDIDATES
+    return len(_cap_per_file(candidates, chunks, per_file, k)) >= k
 
 
 def _rerank_candidates(
@@ -766,8 +788,12 @@ class Searcher:
         since_mtime_ns: int | None = None,
         module: str | None = None,
         week_range: tuple[int, int] | None = None,
+        path_filter: Callable[[str], bool] | None = None,
     ) -> list[Hit]:
         """Return up to ``k`` hits, capped per file and optionally filtered."""
+        extra: dict[str, Any] = {}
+        if path_filter is not None:
+            extra["path_filter"] = path_filter
         return self.get_hits(
             query,
             k=k,
@@ -780,6 +806,7 @@ class Searcher:
             since_mtime_ns=since_mtime_ns,
             module=module,
             week_range=week_range,
+            **extra,
         )
 
     def get_hits(
@@ -796,8 +823,12 @@ class Searcher:
         since_mtime_ns: int | None = None,
         module: str | None = None,
         week_range: tuple[int, int] | None = None,
+        path_filter: Callable[[str], bool] | None = None,
     ) -> list[Hit]:
         """Pure retrieval entry point shared by the CLI and future ``pick``."""
+        extra: dict[str, Any] = {}
+        if path_filter is not None:
+            extra["path_filter"] = path_filter
         return self.search_with_metadata(
             query,
             k=k,
@@ -810,6 +841,7 @@ class Searcher:
             since_mtime_ns=since_mtime_ns,
             module=module,
             week_range=week_range,
+            **extra,
         ).hits
 
     def search_with_metadata(
@@ -827,6 +859,7 @@ class Searcher:
         module: str | None = None,
         week_range: tuple[int, int] | None = None,
         correct_typos: bool = True,
+        path_filter: Callable[[str], bool] | None = None,
     ) -> SearchOutcome:
         """Run :meth:`get_hits` and also report spelling suggestions.
 
@@ -835,6 +868,12 @@ class Searcher:
         correction is searched in place of the typed words when it is the
         only spelling one edit away and it occurs in indexed text; the query
         vector is never recomputed for it.
+
+        ``path_filter`` keeps only the chunks of files whose path it accepts.
+        It applies to the candidates, before reranking and the per-file cap,
+        and more candidates are requested until the accepted ones decide the
+        hits or the index has no more: a file is never lost to how many
+        rejected chunks rank above it.
         """
         if mode not in SEARCH_MODES:
             raise ValueError(
@@ -931,27 +970,43 @@ class Searcher:
                         )
                         if keyword_pairs:
                             corrected_query = correction
-            candidates, keyword_info, vector_info, rrf_scores = _ranked_candidates(
-                self.store,
-                mode,
-                keyword_pairs,
-                query_vector,
-                limit,
-                prefix,
-                kind_val,
-                since_mtime_ns,
-                module_val,
-                week_range_val,
-            )
-            chunks = self.store.fetch_chunks(
-                [chunk_id for chunk_id, _ in candidates]
-            )
-
-        selected = [
-            (chunk_id, score)
-            for chunk_id, score in candidates
-            if chunk_id in chunks
-        ]
+                            match_query = fts_query(correction)
+            chunks: dict[int, ChunkRow] = {}
+            while True:
+                candidates, keyword_info, vector_info, rrf_scores = _ranked_candidates(
+                    self.store,
+                    mode,
+                    keyword_pairs,
+                    query_vector,
+                    limit,
+                    prefix,
+                    kind_val,
+                    since_mtime_ns,
+                    module_val,
+                    week_range_val,
+                )
+                chunks.update(
+                    self.store.fetch_chunks(
+                        [chunk_id for chunk_id, _ in candidates if chunk_id not in chunks]
+                    )
+                )
+                selected = [
+                    (chunk_id, score)
+                    for chunk_id, score in candidates
+                    if chunk_id in chunks
+                    and (path_filter is None or path_filter(chunks[chunk_id].path))
+                ]
+                if path_filter is None or _decides_hits(selected, chunks, k, per_file, rerank):
+                    break
+                # A retriever that returned fewer than asked has no more.
+                more_keyword = len(keyword_pairs) >= limit
+                if not more_keyword and len(vector_info) < limit:
+                    break
+                limit *= _FILTER_CANDIDATE_GROWTH
+                if more_keyword:
+                    keyword_pairs = _keyword_search(
+                        self.store, match_query, limit, *filters
+                    )
 
         # Snippets and reranking follow the words that were actually matched.
         shown_query = corrected_query or query
@@ -1001,8 +1056,14 @@ class Searcher:
         exclude_path: str | None = None,
         module: str | None = None,
         week_range: tuple[int, int] | None = None,
+        path_filter: Callable[[str], bool] | None = None,
     ) -> list[Hit]:
-        """Return up to ``k`` chunks semantically similar to ``query_vectors``."""
+        """Return up to ``k`` chunks semantically similar to ``query_vectors``.
+
+        ``path_filter`` keeps only the chunks of files whose path it accepts,
+        before the per-file cap; more candidates are requested until the
+        accepted ones fill the hits or the index has no more.
+        """
         kind_val, module_val, week_range_val = _validate_filters(
             self.store,
             kind=kind,
@@ -1042,15 +1103,32 @@ class Searcher:
             week_range=week_range_val,
         )
 
+        chunks: dict[int, ChunkRow] = {}
         with _snapshot(self.store):
-            vector_pairs = list(self.store.vector_search(centroid, limit, **vec_kwargs))
-            chunks = self.store.fetch_chunks([int(chunk_id) for chunk_id, _ in vector_pairs])
-
-        scored = [
-            (int(chunk_id), 1.0 / (1.0 + max(0.0, float(dist))))
-            for chunk_id, dist in vector_pairs
-            if int(chunk_id) in chunks
-        ]
+            while True:
+                vector_pairs = list(self.store.vector_search(centroid, limit, **vec_kwargs))
+                chunks.update(
+                    self.store.fetch_chunks(
+                        [
+                            int(chunk_id)
+                            for chunk_id, _ in vector_pairs
+                            if int(chunk_id) not in chunks
+                        ]
+                    )
+                )
+                scored = [
+                    (int(chunk_id), 1.0 / (1.0 + max(0.0, float(dist))))
+                    for chunk_id, dist in vector_pairs
+                    if int(chunk_id) in chunks
+                    and (path_filter is None or path_filter(chunks[int(chunk_id)].path))
+                ]
+                if (
+                    path_filter is None
+                    or _decides_hits(scored, chunks, k, per_file, rerank=False)
+                    or len(vector_pairs) < limit
+                ):
+                    break
+                limit *= _FILTER_CANDIDATE_GROWTH
         hits: list[Hit] = []
         for chunk_id, sim_score in _cap_per_file(scored, chunks, per_file, k):
             chunk = chunks[chunk_id]
