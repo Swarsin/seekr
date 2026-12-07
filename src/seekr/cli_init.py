@@ -3,10 +3,13 @@
 from __future__ import annotations
 
 import os
+import re
 import shlex
 import shutil
+import stat as stat_module
 import subprocess
 import sys
+import tomllib
 from pathlib import Path
 from typing import NoReturn
 
@@ -14,7 +17,7 @@ import typer
 
 import seekr
 
-from . import cli_index, config, setup_flow
+from . import cli_index, config, provision, setup_flow, web_config
 from .config import Config, ConfigError
 from .indexer import Indexer, SyncReport
 from .lifecycle import LifecycleError, lifecycle_lock
@@ -26,6 +29,89 @@ __all__ = ["init", "register"]
 def _fatal(message: str) -> NoReturn:
     typer.echo(f"seekr init: {message}", err=True)
     raise typer.Exit(code=1)
+
+
+def _validate_model_dir(raw_path: Path | str | None) -> Path | None:
+    if raw_path is None:
+        return None
+    candidate = Path(raw_path).expanduser()
+    if not candidate.exists():
+        _fatal(f"model directory does not exist: {candidate}")
+    if not candidate.is_dir():
+        _fatal(f"model path is not a directory: {candidate}")
+    return candidate.resolve()
+
+
+def _embedding_model_cached() -> bool:
+    assets = provision.assets_for(Config())
+    return all(
+        provision.is_cached(asset)
+        for asset in assets
+        if asset.purpose == "embedding"
+    )
+
+
+def _render_config(
+    roots: list[Path] | tuple[Path, ...],
+    *,
+    db_path: Path | None = None,
+    embed_model: Path | None = None,
+) -> str:
+    text = setup_flow.render_config(roots, db_path=db_path)
+    if embed_model is not None:
+        text += f"embed_model = {web_config.toml_string(os.fspath(embed_model))}\n"
+    return text
+
+
+_EMBED_MODEL_LINE = re.compile(
+    r"(?m)^(?P<indent>[ \t]*)embed_model[ \t]*=[ \t]*"
+    r"(?P<value>\"(?:[^\"\\]|\\.)*\"|'[^']*'|[^#\r\n]*)"
+    r"(?P<trailing>[ \t]*(?:#[^\r\n]*)?)(?P<eol>\r?)$"
+)
+
+
+def _set_embed_model(config_path: Path, embed_model: Path) -> None:
+    """Update ``embed_model`` in an existing config, preserving other bytes."""
+    encoded = web_config.toml_string(os.fspath(embed_model))
+    try:
+        text = config_path.read_text(encoding="utf-8")
+    except OSError as exc:
+        raise ConfigError(f"cannot read config file {config_path}: {exc}") from exc
+
+    def replace_line(match: re.Match[str]) -> str:
+        return (
+            f"{match.group('indent')}embed_model = {encoded}"
+            f"{match.group('trailing')}{match.group('eol')}"
+        )
+
+    updated, count = _EMBED_MODEL_LINE.subn(replace_line, text, count=1)
+    if count == 0:
+        if updated and not updated.endswith("\n"):
+            updated += "\n"
+        updated += f"embed_model = {encoded}\n"
+
+    try:
+        parsed = tomllib.loads(updated)
+    except tomllib.TOMLDecodeError as exc:
+        raise ConfigError(
+            f"cannot update embed_model in {config_path}: {exc}"
+        ) from exc
+    if parsed.get("embed_model") != os.fspath(embed_model):
+        raise ConfigError(
+            f"cannot update embed_model in {config_path}; remove any duplicate "
+            "or multiline embed_model entry and retry"
+        )
+
+    try:
+        mode = stat_module.S_IMODE(config_path.stat().st_mode)
+    except OSError:
+        mode = None
+    setup_flow.write_config(config_path, updated, force=True)
+    if mode is not None:
+        try:
+            os.chmod(config_path, mode)
+        except OSError:
+            pass
 
 
 def _validate_directory(raw_path: Path | str) -> Path:
@@ -191,7 +277,15 @@ def _copy_demo_course(demo_dest: Path) -> None:
         _fatal(f"cannot copy demo course to {demo_dest}: {exc}")
 
 
-def _run_demo(*, yes: bool, no_download: bool) -> None:
+def _run_demo(
+    *, yes: bool, no_download: bool, model_dir: Path | None = None
+) -> None:
+    if no_download and model_dir is None and not _embedding_model_cached():
+        _fatal(
+            "the default embedding model is not available locally; run "
+            "`seekr models pull` or pass `--model-dir /path/to/model`"
+        )
+
     data_dir = config.default_data_dir()
     demo_dest = data_dir / "demo-course"
     _copy_demo_course(demo_dest)
@@ -205,11 +299,11 @@ def _run_demo(*, yes: bool, no_download: bool) -> None:
         try:
             setup_flow.write_config(
                 cfg_path,
-                setup_flow.render_config([demo_dest]),
+                _render_config([demo_dest], embed_model=model_dir),
                 force=False,
             )
             typer.echo(f"Config written to {cfg_path}")
-            if not no_download:
+            if not no_download and model_dir is None:
                 _pull_models(yes=yes)
             active_cfg = config.load_config(cfg_path)
         except (ConfigError, FileExistsError, OSError) as exc:
@@ -227,11 +321,11 @@ def _run_demo(*, yes: bool, no_download: bool) -> None:
     try:
         setup_flow.write_config(
             demo_toml,
-            setup_flow.render_config([demo_dest], db_path=demo_db),
+            _render_config([demo_dest], db_path=demo_db, embed_model=model_dir),
             force=True,
         )
         typer.echo(f"Demo config written to {demo_toml}")
-        if not no_download:
+        if not no_download and model_dir is None:
             _pull_models(yes=yes, config_path=demo_toml)
         active_cfg = config.load_config(demo_toml)
     except (ConfigError, FileExistsError, OSError) as exc:
@@ -258,6 +352,12 @@ def init(
         "--no-download",
         help="Skip downloading models and code grammars.",
     ),
+    model_dir: Path | None = typer.Option(
+        None,
+        "--model-dir",
+        metavar="PATH",
+        help="Use a local model directory instead of downloading the default model.",
+    ),
     demo: bool = typer.Option(
         False,
         "--demo",
@@ -275,11 +375,14 @@ def init(
     no_download_flag = no_download if isinstance(no_download, bool) else False
     demo_flag = demo if isinstance(demo, bool) else False
     force_flag = force if isinstance(force, bool) else False
+    model_dir_flag = _validate_model_dir(model_dir)
 
     if demo_flag:
         if raw_paths:
             _fatal("cannot combine PATH arguments with --demo")
-        _run_demo(yes=yes_flag, no_download=no_download_flag)
+        _run_demo(
+            yes=yes_flag, no_download=no_download_flag, model_dir=model_dir_flag
+        )
         return
 
     resolved_roots = _resolve_user_roots(raw_paths, yes=yes_flag)
@@ -305,10 +408,12 @@ def init(
     try:
         if cfg_path.is_file():
             setup_flow.replace_roots(cfg_path, resolved_roots)
+            if model_dir_flag is not None:
+                _set_embed_model(cfg_path, model_dir_flag)
         else:
             setup_flow.write_config(
                 cfg_path,
-                setup_flow.render_config(resolved_roots),
+                _render_config(resolved_roots, embed_model=model_dir_flag),
                 force=False,
             )
     except (ApiError, ConfigError, FileExistsError, OSError) as exc:
@@ -317,7 +422,7 @@ def init(
 
     typer.echo(f"Config written to {cfg_path}")
 
-    if not no_download_flag:
+    if not no_download_flag and model_dir_flag is None:
         _pull_models(yes=yes_flag)
 
     try:

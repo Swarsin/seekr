@@ -48,6 +48,31 @@ class PathsTests(unittest.TestCase):
                     Path("/isolated/state/service.json").resolve(),
                 )
 
+    def test_explicit_data_profile_overrides_all_platforms(self) -> None:
+        with mock.patch.dict(os.environ, {"SEEKR_DATA_DIR": "/isolated/data"}):
+            for platform in ("linux", "darwin", "win32"):
+                self.assertEqual(
+                    paths.data_dir(platform=platform),
+                    Path("/isolated/data").resolve(),
+                )
+            self.assertEqual(
+                config.default_db_path(),
+                Path("/isolated/data").resolve() / "index.db",
+            )
+
+    def test_empty_seekr_data_dir_is_ignored(self) -> None:
+        with mock.patch.dict(
+            os.environ, {"SEEKR_DATA_DIR": "", "XDG_DATA_HOME": "/x/data"}
+        ):
+            self.assertEqual(paths.data_dir(platform="linux"), Path("/x/data/seekr"))
+
+    def test_seekr_data_dir_expands_user(self) -> None:
+        with mock.patch.dict(os.environ, {"SEEKR_DATA_DIR": "~/seekr-data"}):
+            self.assertEqual(
+                paths.data_dir(platform="darwin"),
+                Path("~/seekr-data").expanduser().resolve(),
+            )
+
     def test_windows_dirs_are_local_not_roaming(self) -> None:
         def fake_folder(csidl: str) -> str:
             return {

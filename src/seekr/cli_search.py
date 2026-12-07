@@ -664,7 +664,10 @@ def _vectors_for_target(
     language = language_for(target_path) if file_kind == "code" else None
     specs = chunk(file_kind, extracted.units, cfg, language=language)
     if not specs:
-        return []
+        raise SearchError(
+            f"no extractable text found in {target_path}; the file may be empty "
+            "or use an unsupported format"
+        )
 
     active_embedder = embedder if embedder is not None else build_embedder(cfg)
     actual_dim = _embedder_dim(active_embedder)
@@ -701,6 +704,12 @@ def get_similar_hits(
         raise SearchError("k must be a positive integer")
     if per_file <= 0:
         raise SearchError("per-file must be a positive integer")
+    raw_target = str(target)
+    if not raw_target.strip():
+        raise SearchError("target path must not be empty; pass a file to compare")
+    expanded_target = Path(raw_target).expanduser()
+    if expanded_target.is_dir():
+        raise SearchError(f"target {expanded_target} is a directory; pass a file")
     kind_val = normalise_kind(kind)
     since_mtime_ns = parse_since(since)
     module_val = _normalise_module(module)
@@ -710,7 +719,7 @@ def get_similar_hits(
         similar_kwargs["module"] = module_val
     if week_range is not None:
         similar_kwargs["week_range"] = week_range
-    target_path = Path(target).expanduser().resolve(strict=False)
+    target_path = expanded_target.resolve(strict=False)
     selected_cfg = cfg if cfg is not None else load_config()
     if (
         use_service
@@ -1008,7 +1017,7 @@ def _build_search_command(typer_module: Any) -> Any:
 
 def _build_similar_command(typer_module: Any) -> Any:
     def similar(
-        target: Path = typer_module.Argument(
+        target: str = typer_module.Argument(
             ..., metavar="PATH", help="Indexed file or document on disk to match against."
         ),
         k: int = typer_module.Option(
