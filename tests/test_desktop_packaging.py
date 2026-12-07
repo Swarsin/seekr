@@ -61,6 +61,36 @@ def test_size_gate_fails_closed(tmp_path):
             check(tmp_path, invalid)
 
 
+def test_size_gate_counts_symlinked_and_hard_linked_files_once(tmp_path):
+    check = script("check_size").check_size
+    real = tmp_path / "bundle" / "pkg"
+    real.mkdir(parents=True)
+    library = real / "libexample.dylib"
+    library.write_bytes(b"a" * 100)
+    (tmp_path / "bundle" / "other.bin").write_bytes(b"b" * 10)
+    try:
+        # PyInstaller's macOS layout: a top-level link to a library elsewhere,
+        # plus framework-style directory links.
+        (tmp_path / "bundle" / "libexample.dylib").symlink_to(library)
+        (tmp_path / "bundle" / "Current").symlink_to(real, target_is_directory=True)
+        (tmp_path / "bundle" / "dangling").symlink_to(tmp_path / "missing")
+    except (OSError, NotImplementedError):
+        pytest.skip("this platform or account cannot create symlinks")
+    try:
+        (real / "hard-link.dylib").hardlink_to(library)
+    except (OSError, NotImplementedError):
+        pass
+    assert check(tmp_path / "bundle", .00011) == 110
+    with pytest.raises(ValueError, match="exceeds"):
+        check(tmp_path / "bundle", .000109)
+    # A directory of nothing but links holds no artifact bytes and fails closed.
+    links_only = tmp_path / "links-only"
+    links_only.mkdir()
+    (links_only / "link").symlink_to(library)
+    with pytest.raises(ValueError, match="no artifacts"):
+        check(links_only)
+
+
 def test_icons_have_valid_container_headers(tmp_path):
     import struct
 
