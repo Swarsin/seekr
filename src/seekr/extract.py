@@ -4,12 +4,18 @@ from __future__ import annotations
 
 import html
 import re
+import threading
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 from types import ModuleType
+from typing import TYPE_CHECKING, Any, Protocol
 
 from . import pathnorm
 from .models import ExtractedUnit
+
+if TYPE_CHECKING:
+    from .config import Config
 
 _KIND_BY_SUFFIX = {
     ".md": "markdown",
@@ -57,6 +63,18 @@ _TEXT_KINDS = frozenset({"markdown", "text", "code"})
 _MIN_PDF_PAGE_WORDS = 20
 _BINARY_SNIFF_BYTES = 8192
 _PDF_ERRORS = (RuntimeError, ValueError, KeyError, IndexError, TypeError)
+_OCR_DPI = 200
+# Keep the rendered image bounded for oversized pages (posters, large scans).
+_OCR_MAX_PIXELS_PER_SIDE = 6000
+_OCR_INSTALL_HINT = (
+    "install the optional rapidocr_onnxruntime package or the tesseract executable, "
+    'or set ocr_mode = "off" in config.toml'
+)
+_OCR_MISSING_LABELS = {
+    "auto": "no local OCR backend (rapidocr_onnxruntime or tesseract) is installed",
+    "rapidocr": "the rapidocr_onnxruntime package is not installed",
+    "tesseract": "the tesseract executable is not installed",
+}
 
 _TIMESTAMP_PATTERN = r"(?:\d+:){1,2}\d{1,2}(?:[.,]\d{1,3})?"
 _CUE_TIMING_RE = re.compile(
@@ -77,6 +95,116 @@ class ExtractionResult:
     warnings: list[str]
 
 
+class OcrBackend(Protocol):
+    """A local OCR engine that turns a rendered page image into text."""
+
+    name: str
+
+    def recognize(self, image: bytes) -> str:
+        """Return the text recognized in a PNG-encoded *image*."""
+        ...
+
+
+OcrResolver = Callable[[str], "OcrBackend | None"]
+
+
+def _default_ocr_resolver(mode: str) -> OcrBackend | None:
+    from . import extract_documents
+
+    return extract_documents.resolve_ocr_backend(mode)
+
+
+class PdfOcr:
+    """Optional OCR fallback for PDF pages with little embedded text.
+
+    The backend is resolved lazily, the first time a page actually needs OCR,
+    so corpora without scanned pages never load an OCR engine.  When no local
+    backend is available, affected pages are counted instead of failing and
+    :meth:`take_summary` reports them once.
+    """
+
+    def __init__(
+        self,
+        mode: str,
+        min_words: int = _MIN_PDF_PAGE_WORDS,
+        *,
+        backend: OcrBackend | None = None,
+        resolver: OcrResolver | None = None,
+    ) -> None:
+        if mode == "off":
+            raise ValueError("PdfOcr requires an enabled ocr_mode")
+        self.mode = mode
+        self.min_words = min_words
+        self._backend = backend
+        self._resolved = backend is not None
+        self._resolver = resolver or _default_ocr_resolver
+        self._unavailable_detail = ""
+        self._pages_without_backend = 0
+        self._lock = threading.Lock()
+
+    @classmethod
+    def from_config(cls, cfg: Config) -> PdfOcr | None:
+        """Return the OCR fallback configured by *cfg*, or ``None`` when off."""
+        if cfg.ocr_mode == "off":
+            return None
+        return cls(cfg.ocr_mode, cfg.ocr_min_words)
+
+    def _resolve(self) -> OcrBackend | None:
+        if not self._resolved:
+            self._resolved = True
+            try:
+                self._backend = self._resolver(self.mode)
+            except Exception as exc:  # noqa: BLE001 - a broken optional engine must not stop indexing
+                self._backend = None
+                self._unavailable_detail = f"{exc.__class__.__name__}: {exc}"
+        return self._backend
+
+    def recognize(self, page: Any) -> str | None:
+        """Render *page* offline and return its OCR text.
+
+        Returns ``None`` when no backend is available.  Rendering and engine
+        failures propagate so the caller can report them per page.
+        """
+        with self._lock:
+            backend = self._resolve()
+            if backend is None:
+                self._pages_without_backend += 1
+                return None
+            pixmap = page.get_pixmap(dpi=_ocr_dpi(page))
+            image = pixmap.tobytes("png")
+            return backend.recognize(image)
+
+    def take_summary(self) -> str | None:
+        """Return one warning for pages skipped without a backend, then reset."""
+        with self._lock:
+            count = self._pages_without_backend
+            self._pages_without_backend = 0
+        if count == 0:
+            return None
+        reason = _OCR_MISSING_LABELS.get(self.mode, f"OCR backend {self.mode!r} is unavailable")
+        if self._unavailable_detail:
+            reason = (
+                f"the {self.mode} OCR backend could not be loaded "
+                f"({self._unavailable_detail})"
+            )
+        return (
+            f"{count} PDF page(s) with fewer than {self.min_words} embedded words were "
+            f'indexed without OCR because ocr_mode = "{self.mode}" but {reason}; '
+            f"{_OCR_INSTALL_HINT}"
+        )
+
+
+def _ocr_dpi(page: Any) -> int:
+    try:
+        longest_side_points = max(float(page.rect.width), float(page.rect.height))
+    except (AttributeError, TypeError, ValueError):
+        return _OCR_DPI
+    if longest_side_points <= 0:
+        return _OCR_DPI
+    capped = int(_OCR_MAX_PIXELS_PER_SIDE * 72 / longest_side_points)
+    return max(1, min(_OCR_DPI, capped))
+
+
 def kind_for(path: Path) -> str | None:
     """Return the seekr file kind for *path*, or ``None`` when unsupported."""
     return _KIND_BY_SUFFIX.get(Path(path).suffix.lower())
@@ -87,12 +215,13 @@ def language_for(path: Path) -> str | None:
     return _LANGUAGE_BY_SUFFIX.get(Path(path).suffix.lower())
 
 
-def extract(path: Path, kind: str) -> ExtractionResult:
+def extract(path: Path, kind: str, *, ocr: PdfOcr | None = None) -> ExtractionResult:
     """Extract location-tagged text units from *path*.
 
     ``FileNotFoundError`` is deliberately allowed to propagate so the indexer
     can treat a file that vanished between scanning and reading as removed.
     All other read and parse failures are reported as :class:`ExtractionError`.
+    *ocr* enables the optional OCR fallback for sparse PDF pages.
     """
     source = Path(path)
     suffix = source.suffix.lower()
@@ -115,7 +244,7 @@ def extract(path: Path, kind: str) -> ExtractionResult:
             warnings=warnings,
         )
     if kind == "pdf":
-        return _extract_pdf(source)
+        return _extract_pdf(source, ocr)
     if kind == "transcript":
         return _extract_transcript(source)
     if kind == "word":
@@ -274,7 +403,21 @@ def _load_pymupdf() -> ModuleType:
     return pymupdf
 
 
-def _extract_pdf(path: Path) -> ExtractionResult:
+def _ocr_page_text(
+    ocr: PdfOcr, page: Any, number: int, embedded: str, warnings: list[str]
+) -> str | None:
+    try:
+        recognized = ocr.recognize(page)
+    except Exception as exc:  # noqa: BLE001 - one bad page must not stop the file
+        warnings.append(f"page {number} OCR failed: {exc}")
+        return None
+    text = (recognized or "").strip()
+    if not text or len(text.split()) <= len(embedded.split()):
+        return None
+    return text
+
+
+def _extract_pdf(path: Path, ocr: PdfOcr | None = None) -> ExtractionResult:
     pymupdf = _load_pymupdf()
     pdf_errors = _PDF_ERRORS
     native_error = getattr(getattr(pymupdf, "mupdf", None), "FzErrorBase", None)
@@ -313,7 +456,13 @@ def _extract_pdf(path: Path) -> ExtractionResult:
                 warnings.append(warning)
                 read_errors.append(warning)
                 continue
-            if len(page_text.split()) < _MIN_PDF_PAGE_WORDS:
+            word_count = len(page_text.split())
+            ocr_text = None
+            if ocr is not None and word_count < ocr.min_words:
+                ocr_text = _ocr_page_text(ocr, page, number, page_text, warnings)
+            if ocr_text is not None:
+                page_text = ocr_text
+            elif word_count < _MIN_PDF_PAGE_WORDS:
                 warnings.append(f"page {number} has no extractable text")
                 continue
             units.append(

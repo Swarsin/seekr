@@ -3,8 +3,12 @@
 from __future__ import annotations
 
 import importlib
+import importlib.util
 import json
 import re
+import shutil
+import subprocess
+import sys
 import xml.etree.ElementTree as ET
 import zipfile
 import zlib
@@ -16,12 +20,17 @@ from .extract import ExtractionError, ExtractionResult, _read_text, os_open_path
 from .models import ExtractedUnit
 
 __all__ = [
+    "OcrError",
+    "RapidOcr",
+    "TesseractOcr",
+    "available_ocr_backends",
     "extract_docx",
     "extract_html",
     "extract_latex",
     "extract_notebook",
     "extract_org",
     "extract_pptx",
+    "resolve_ocr_backend",
 ]
 
 _OLE2_MAGIC = b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1"
@@ -692,3 +701,102 @@ def extract_org(path: Path) -> ExtractionResult:
         units=[ExtractedUnit(text="\n".join(lines), locator="", loc_start=0.0)],
         warnings=warnings,
     )
+
+
+# -- optional local OCR backends ---------------------------------------------
+#
+# Both engines run entirely on this machine.  rapidocr_onnxruntime ships its
+# models inside the wheel and tesseract reads locally installed language data,
+# so neither downloads anything.  Neither is a required dependency.
+
+_RAPIDOCR_MODULE = "rapidocr_onnxruntime"
+_TESSERACT_TIMEOUT_SECONDS = 120.0
+
+
+class OcrError(RuntimeError):
+    """Raised when a local OCR engine fails to recognize a page image."""
+
+
+class TesseractOcr:
+    """OCR through a locally installed ``tesseract`` executable."""
+
+    name = "tesseract"
+
+    def __init__(
+        self, executable: str, *, timeout: float = _TESSERACT_TIMEOUT_SECONDS
+    ) -> None:
+        self.executable = executable
+        self.timeout = timeout
+
+    def recognize(self, image: bytes) -> str:
+        kwargs: dict[str, Any] = {}
+        if sys.platform == "win32":
+            kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        try:
+            completed = subprocess.run(
+                [self.executable, "stdin", "stdout"],
+                input=image,
+                capture_output=True,
+                timeout=self.timeout,
+                check=False,
+                **kwargs,
+            )
+        except subprocess.TimeoutExpired as exc:
+            raise OcrError(f"tesseract timed out after {self.timeout:g}s") from exc
+        except OSError as exc:
+            raise OcrError(f"cannot run tesseract: {exc}") from exc
+        if completed.returncode != 0:
+            detail = completed.stderr.decode("utf-8", errors="replace").strip()
+            raise OcrError(detail or f"tesseract exited with status {completed.returncode}")
+        return completed.stdout.decode("utf-8", errors="replace")
+
+
+class RapidOcr:
+    """OCR through the optional ``rapidocr_onnxruntime`` package."""
+
+    name = "rapidocr"
+
+    def __init__(self) -> None:
+        module = importlib.import_module(_RAPIDOCR_MODULE)
+        self._engine = module.RapidOCR()
+
+    def recognize(self, image: bytes) -> str:
+        result, _elapsed = self._engine(image)
+        lines: list[str] = []
+        for item in result or ():
+            if len(item) > 1 and item[1]:
+                lines.append(str(item[1]).strip())
+        return "\n".join(line for line in lines if line)
+
+
+def _rapidocr_location() -> str | None:
+    try:
+        spec = importlib.util.find_spec(_RAPIDOCR_MODULE)
+    except (ImportError, ValueError):
+        return None
+    if spec is None:
+        return None
+    return str(getattr(spec, "origin", None) or _RAPIDOCR_MODULE)
+
+
+def available_ocr_backends() -> dict[str, str | None]:
+    """Return where each local OCR backend is installed, without loading it."""
+    return {"rapidocr": _rapidocr_location(), "tesseract": shutil.which("tesseract")}
+
+
+def resolve_ocr_backend(mode: str) -> RapidOcr | TesseractOcr | None:
+    """Load the local OCR backend selected by *mode*, or ``None`` if missing.
+
+    ``auto`` prefers rapidocr_onnxruntime and falls back to tesseract.  An
+    installed engine that fails to load raises, so callers can report why.
+    """
+    available = available_ocr_backends()
+    if mode in {"auto", "rapidocr"} and available["rapidocr"] is not None:
+        try:
+            return RapidOcr()
+        except Exception:
+            if mode == "rapidocr" or available["tesseract"] is None:
+                raise
+    if mode in {"auto", "tesseract"} and available["tesseract"] is not None:
+        return TesseractOcr(available["tesseract"])
+    return None

@@ -11,6 +11,7 @@ from typing import Literal
 
 from . import platform_info
 from .config import Config, ConfigError, default_config_path, load_config
+from .extract_documents import available_ocr_backends
 from .platform_info import Mount, is_polled_root
 from .provision import ModelAsset, assets_for, is_cached, missing_grammars
 
@@ -98,6 +99,7 @@ class DoctorProbes:
     mounts: Callable[[], list[Mount]] = platform_info.read_mounts
     is_wsl: Callable[[], bool] = platform_info.is_wsl
     daemon_state: Callable[[], str] = _default_daemon_state
+    ocr_backends: Callable[[], dict[str, str | None]] = available_ocr_backends
 
 
 def _memory_connection() -> sqlite3.Connection:
@@ -398,6 +400,50 @@ def _check_wsl_roots(cfg: Config | None, probes: DoctorProbes) -> DoctorCheck | 
     )
 
 
+def _check_ocr(cfg: Config | None, probes: DoctorProbes) -> DoctorCheck:
+    if cfg is None:
+        return DoctorCheck(
+            "OCR",
+            False,
+            "not checked because config could not be loaded",
+            severity="info",
+        )
+    backends = probes.ocr_backends()
+    installed = [name for name in ("rapidocr", "tesseract") if backends.get(name)]
+    if cfg.ocr_mode == "off":
+        available = f"; installed: {', '.join(installed)}" if installed else ""
+        return DoctorCheck(
+            "OCR",
+            True,
+            f"off (set ocr_mode in config.toml to OCR scanned PDF pages){available}",
+            severity="info",
+        )
+    wanted = installed if cfg.ocr_mode == "auto" else [
+        name for name in installed if name == cfg.ocr_mode
+    ]
+    if wanted:
+        name = wanted[0]
+        return DoctorCheck(
+            "OCR",
+            True,
+            f"{cfg.ocr_mode} (using {name} at {backends[name]})",
+            severity="info",
+        )
+    missing = (
+        "no local OCR backend is installed"
+        if cfg.ocr_mode == "auto"
+        else f"{cfg.ocr_mode} is not installed"
+    )
+    return DoctorCheck(
+        "OCR",
+        False,
+        f"{cfg.ocr_mode}, but {missing}; scanned PDF pages are indexed without OCR",
+        "install the optional rapidocr_onnxruntime package (pip) or the tesseract "
+        'executable, or set ocr_mode = "off"',
+        severity="info",
+    )
+
+
 def _check_daemon(probes: DoctorProbes) -> DoctorCheck:
     state = probes.daemon_state()
     running = state.strip().lower().startswith("running")
@@ -429,6 +475,7 @@ def run_doctor(
     checks.append(_check_roots(loaded_cfg))
     checks.extend(_check_models(loaded_cfg, active_probes))
     checks.append(_check_grammars(active_probes))
+    checks.append(_check_ocr(loaded_cfg, active_probes))
     wsl_check = _check_wsl_roots(loaded_cfg, active_probes)
     if wsl_check is not None:
         checks.append(wsl_check)

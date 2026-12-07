@@ -26,7 +26,7 @@ from . import pathnorm
 from .chunking import ChunkingWarning, MissingGrammarWarning, chunk
 from .config import Config
 from .course import CourseLabel, compile_week_pattern, label_for, labels_signature
-from .extract import ExtractionError, ExtractionResult
+from .extract import ExtractionError, ExtractionResult, PdfOcr
 from .logging_config import log_event
 from .models import text_sha
 from .store import DocRow, StoredChunk
@@ -136,8 +136,10 @@ def _warn_if_legacy_office(
 
 # Thin proxies keep the extractor patchable both as ``seekr.indexer.extract``
 # (tests) and as ``seekr.extract.extract`` (the module's public location).
-def extract(path: Path, kind: str) -> ExtractionResult:
-    return _extract_module.extract(path, kind)
+def extract(path: Path, kind: str, *, ocr: PdfOcr | None = None) -> ExtractionResult:
+    if ocr is None:
+        return _extract_module.extract(path, kind)
+    return _extract_module.extract(path, kind, ocr=ocr)
 
 
 def kind_for(path: Path) -> str | None:
@@ -359,6 +361,7 @@ class Indexer:
                 resolved_roots.append(resolved)
         self._resolved_roots: tuple[Path, ...] = tuple(resolved_roots)
         self._week_re = compile_week_pattern(self.cfg.week_pattern)
+        self._ocr = PdfOcr.from_config(cfg)
 
     def _compile_ignore_patterns(self) -> None:
         patterns = self.cfg.ignore_globs
@@ -437,6 +440,8 @@ class Indexer:
         seen: set[str] = set()
         healthy_roots: list[Path] = []
         self._racy_cutoff_ns = self._load_racy_cutoff()
+        if self._ocr is not None:
+            self._ocr.take_summary()  # Count only pages skipped during this sync.
 
         try:
             try:
@@ -483,19 +488,18 @@ class Indexer:
                 self._prune_root(root, seen, report)
         finally:
             self._racy_cutoff_ns = None
+            first_root = healthy_roots[0] if healthy_roots else (roots[0] if roots else "")
             if report.missing_grammars:
                 report.missing_grammars = dict(sorted(report.missing_grammars.items()))
-                first_root = (
-                    healthy_roots[0]
-                    if healthy_roots
-                    else (roots[0] if roots else "")
-                )
                 report.warnings.append(
                     (
                         str(first_root),
                         grammar_summary_message(report.missing_grammars),
                     )
                 )
+            ocr_summary = self._ocr.take_summary() if self._ocr is not None else None
+            if ocr_summary is not None:
+                report.warnings.append((str(first_root), ocr_summary))
             self._last_report = report
             try:
                 self.store.set_last_error_count(len(report.errors))
@@ -968,7 +972,10 @@ class Indexer:
                 return None, outcome
 
             try:
-                extraction = extract(path, kind)
+                if self._ocr is not None and kind == "pdf":
+                    extraction = extract(path, kind, ocr=self._ocr)
+                else:
+                    extraction = extract(path, kind)
             except FileNotFoundError:
                 outcome.result = self._remove_vanished(
                     path, outcome, docs_cache=docs_cache
