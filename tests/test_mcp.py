@@ -807,6 +807,22 @@ class McpGetSectionReaderTests(_SectionIndexTestCase):
         self.assertIn("seekr index", message)
         self.assertIn("search", message)
 
+    def test_read_section_miss_never_resolves_named_tilde_accounts(self) -> None:
+        try:
+            import pwd
+        except ImportError:
+            self.skipTest("pwd module is POSIX-only")
+
+        def refusing_getpwnam(name: str) -> Any:
+            raise AssertionError(f"named account lookup triggered for {name!r}")
+
+        with (
+            mock.patch.object(pwd, "getpwnam", refusing_getpwnam),
+            self.assertRaises(LookupError) as ctx,
+        ):
+            read_section("~otheruser/ghost.md", locator="p.1", cfg=self.cfg)
+        self.assertIn("is not indexed", str(ctx.exception))
+
     def test_readers_reuse_the_shared_read_only_connection(self) -> None:
         real_open = cli_search._read_only_connection
         opened: list[Path] = []
