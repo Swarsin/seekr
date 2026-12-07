@@ -15,6 +15,7 @@ not need a second mapping layer.
 from __future__ import annotations
 
 import hashlib
+import json
 import os
 import stat
 import tempfile
@@ -26,7 +27,9 @@ from pathlib import Path
 
 from . import pathnorm
 from .config import Config, ConfigError, load_config
-from .web_contract import ApiError
+from .locks import FileLock
+from .paths import state_dir
+from .web_contract import PIN_QUERY_CHARS, PINS_MAX, ApiError
 
 __all__ = [
     "ROOTS_LIMIT",
@@ -36,10 +39,12 @@ __all__ = [
     "add_root",
     "config_revision",
     "inspect_config",
+    "read_pins",
     "read_roots",
     "remove_root",
     "set_roots",
     "toml_string",
+    "update_pin",
 ]
 
 ROOTS_LIMIT = 50
@@ -904,3 +909,60 @@ def _rewrite_roots(
                 pass
 
     return RootsConfig(path=config_path, roots=new_roots, revision=_revision(candidate))
+
+
+def read_pins() -> list[dict[str, str]]:
+    path = state_dir() / "pinned_topics.json"
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (FileNotFoundError, UnicodeError, json.JSONDecodeError):
+        return []
+    if not isinstance(data, list):
+        return []
+    pins = []
+    seen = set()
+    for row in data:
+        if not isinstance(row, dict):
+            continue
+        if not isinstance(row.get("query"), str) or not isinstance(row.get("created_at"), str):
+            continue
+        query = row["query"].strip()
+        key = query.casefold()
+        if not 1 <= len(query) <= PIN_QUERY_CHARS or key in seen:
+            continue
+        seen.add(key)
+        pins.append({"query": query, "created_at": row["created_at"]})
+        if len(pins) == PINS_MAX:
+            break
+    return pins
+
+
+def update_pin(query: str, created_at: str | None) -> tuple[dict[str, str] | None, bool]:
+    """Add a timestamped query or remove it when created_at is None."""
+    path = state_dir() / "pinned_topics.json"
+    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    with FileLock(path.with_suffix(".lock")):
+        pins = read_pins()
+        key = query.casefold()
+        pin = next((row for row in pins if row["query"].casefold() == key), None)
+        if created_at is None:
+            if pin is None:
+                return None, False
+            pins.remove(pin)
+        else:
+            if pin is not None:
+                return pin, False
+            if len(pins) >= PINS_MAX:
+                raise ApiError(409, "pins_limit", f"at most {PINS_MAX} topics can be pinned")
+            pin = {"query": query, "created_at": created_at}
+            pins.append(pin)
+        fd, temporary = tempfile.mkstemp(dir=path.parent, prefix=".pinned_topics.", suffix=".tmp")
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                json.dump(pins, handle, ensure_ascii=False)
+                handle.flush()
+                os.fsync(handle.fileno())
+            os.replace(temporary, path)
+        finally:
+            Path(temporary).unlink(missing_ok=True)
+    return pin, True

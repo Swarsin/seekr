@@ -15,11 +15,14 @@
   "use strict";
 
   var POLL_MS = 1000;
-  var DEFAULT_K = 10;
-  var DEFAULT_PER_FILE = 2;
 
   var session = { token: null, pending: null, limits: null };
   var quickMode = window.location.pathname === "/quick";
+  var DEFAULT_K = quickMode ? 8 : 10;
+  var DEFAULT_PER_FILE = quickMode ? 1 : 2;
+  var pinsSeq = 0;
+  var pinsTimer = null;
+  var lastPins = null;
   var flow = null;
   var wizardActive = false;
   var wizardSeen = false;
@@ -528,7 +531,7 @@
       }
       return;
     }
-    await Promise.all([refreshStatus(), refreshRoots(), refreshCourse()]);
+    await Promise.all([refreshStatus(), refreshRoots(), refreshCourse(), refreshPins()]);
     handleHash();
     if (state.job && !state.jobTimer) {
       pollJob();
@@ -1230,6 +1233,7 @@
     if (job.operation === "index" || job.operation === "download") {
       refreshRoots();
       refreshCourse();
+      refreshPins();
     }
   }
 
@@ -1951,8 +1955,10 @@
     if (group.first) {
       parts.push("first appearance");
     }
-    if (Array.isArray(group.chunk_ids) && group.chunk_ids.length) {
-      parts.push(plural(group.chunk_ids.length, "passage", "passages"));
+    var count = state.lastHits.filter(function (hit) { return hitMatchesSpreadGroup(hit, group); }).length;
+    if (!count && Array.isArray(group.chunk_ids)) { count = group.chunk_ids.length; }
+    if (count) {
+      parts.push(plural(count, "passage", "passages"));
     }
     return parts.join(", ");
   }
@@ -2130,13 +2136,23 @@
       setText(meta, "");
       state.visibleHits = [];
       state.activeHitIndex = -1;
+      var actions = [];
+      if (quickMode && selectedMode() === "keyword" && !indexRunning()) {
+        actions.push(button("Back to smart search", "button-quiet", function () {
+          setMode("hybrid");
+          runSearch();
+        }));
+      }
+      if (hasFilters()) {
+        actions.push(button("Clear filters and search again", "button-quiet", function () {
+          clearFilters();
+          runSearch();
+        }));
+      }
       append(holder, notice("quiet", "No passages match", [
         ["Nothing in the index matched ", el("q", null, state.lastQuery), "."],
         hasFilters() ? "Try clearing the filters, using fewer words, or a different match option." : "Try fewer or different words, or a different match option.",
-      ], hasFilters() ? [button("Clear filters and search again", "button-quiet", function () {
-        clearFilters();
-        runSearch();
-      })] : []));
+      ], actions));
       announce("No passages match.");
       return;
     }
@@ -2232,8 +2248,67 @@
     return str(hit.location) || str(hit.posix_location) || formatPosixLocation(hit.path, hit.locator);
   }
 
+  function renderPins(pins) {
+    var list = byId("pin-list");
+    clear(list);
+    pins.forEach(function (pin) {
+      var row = el("li");
+      var queryButton = button(pin.query, "button-quiet pin-query", function () {
+        byId("query").value = pin.query;
+        runSearch({ supersede: true });
+      });
+      append(row, queryButton, el("span", "field-hint", "Appears in"));
+      pin.spread.forEach(function (group) {
+        var label = displayModule(group.module) || "Other";
+        if (typeof group.week === "number") { label += " · Week " + group.week; }
+        append(row, el("span", "hit-pill", label));
+      });
+      if (!pin.spread.length) { append(row, el("span", "field-hint", "No module or week matches")); }
+      var remove = button("Remove", "button-quiet", function () { return changePin("DELETE", pin.query); });
+      remove.setAttribute("aria-label", "Remove " + pin.query);
+      append(list, append(row, remove));
+    });
+    var panel = byId("pinned-topics");
+    if (!pins.length) { panel.open = false; }
+    show(panel, pins.length > 0);
+  }
+
+  async function refreshPins() {
+    if (quickMode) { return; }
+    var seq = ++pinsSeq;
+    window.clearTimeout(pinsTimer);
+    try {
+      var response = await api("GET", "/api/pins");
+      if (seq !== pinsSeq) { return; }
+      var pins = response.data.pins;
+      var snapshot = JSON.stringify(pins);
+      if (lastPins !== snapshot) {
+        renderPins(pins);
+        lastPins = snapshot;
+      }
+    } catch (err) {
+      if (seq === pinsSeq) { setText(byId("pin-feedback"), err.message || "Could not load pinned topics."); }
+    } finally {
+      if (seq === pinsSeq && byId("pinned-topics").open && document.visibilityState === "visible") {
+        pinsTimer = window.setTimeout(refreshPins, 30000);
+      }
+    }
+  }
+
+  async function changePin(method, query) {
+    try {
+      var response = await api(method, "/api/pins", {query: query});
+      if (method === "POST") { byId("pinned-topics").open = true; }
+      await refreshPins();
+      announce(method === "DELETE" ? "Topic removed." : response.data.created ? "Topic pinned." : "Already pinned.");
+    } catch (err) {
+      setText(byId("pin-feedback"), err.message || "Could not update pinned topics.");
+    }
+  }
+
   function rootRelativePath(path) {
     var roots = state.roots && Array.isArray(state.roots.roots) ? state.roots.roots : [];
+    if (state.roots && Array.isArray(state.roots.resolved_roots)) { roots = roots.concat(state.roots.resolved_roots); }
     var best = "";
     roots.forEach(function (root) {
       var trimmed = str(root).replace(/[\\/]+$/, "");
@@ -3317,6 +3392,22 @@
       changed: renderExtra,
     });
     document.body.classList.toggle("quick-mode", quickMode);
+    if (!quickMode) {
+      byId("pin-topic").addEventListener("click", function () {
+        var query = byId("query").value.trim();
+        if (!query || Array.from(query).length > 200) {
+          setText(byId("pin-feedback"), "Enter a topic of 1 to 200 characters.");
+          byId("query").focus();
+          return;
+        }
+        setText(byId("pin-feedback"), "");
+        return changePin("POST", query);
+      });
+      byId("pinned-topics").addEventListener("toggle", function () {
+        if (byId("pinned-topics").open) { refreshPins(); }
+        else { window.clearTimeout(pinsTimer); }
+      });
+    }
     show(byId("desktop-settings-form"), Boolean(tauri()));
     show(byId("folder-browse"), Boolean(tauri()));
     byId("folder-browse").addEventListener("click", async function () {
@@ -3435,8 +3526,8 @@
     if (quickMode) {
       byId("search-heading").textContent = "Quick search";
       byId("query-hint").textContent = "↑/↓ selects · Enter previews in seekr · Ctrl/⌘+Enter opens the file · Esc closes";
-      byId("filter-k").value = "8";
-      byId("filter-per-file").value = "1";
+      byId("filter-k").value = String(DEFAULT_K);
+      byId("filter-per-file").value = String(DEFAULT_PER_FILE);
       var quickQuery = byId("query");
       quickQuery.setAttribute("role", "combobox");
       quickQuery.setAttribute("aria-controls", "hit-list");
@@ -3445,6 +3536,7 @@
       byId("hit-list").setAttribute("role", "listbox");
       byId("hit-list").setAttribute("aria-label", "Results");
       quickQuery.addEventListener("input", function () {
+        if (!indexRunning()) { setMode("hybrid"); }
         window.clearTimeout(quickTimer);
         // Invalidate any reply for the previous text immediately, not only
         // after the debounce. Enter must never select a stale topic's result.
@@ -3540,6 +3632,7 @@
     refreshStatus();
     refreshRoots();
     refreshCourse();
+    refreshPins();
   }
 
   // ---------------------------------------------------------------- keyboard

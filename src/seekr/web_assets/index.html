@@ -106,7 +106,9 @@
           <label class="visually-hidden" for="query">Search for</label>
           <input class="query-input" id="query" name="query" type="search" autocomplete="off" spellcheck="false" maxlength="2000" placeholder="Words, a phrase, or a description of what you need" aria-describedby="query-hint">
           <button type="submit" class="button button-primary" id="search-submit">Search</button>
+          <button type="button" class="button button-secondary" id="pin-topic">Pin topic</button>
         </div>
+        <p id="pin-feedback" role="status" hidden></p>
         <p class="field-hint" id="query-hint">Press / to focus, Enter to search, ↑/↓ to move, Enter to preview, o to open, Esc to close.</p>
 
         <fieldset class="modes" id="mode-fieldset">
@@ -192,6 +194,10 @@
         </details>
       </form>
 
+      <details id="pinned-topics" hidden>
+        <summary>Pinned topics</summary>
+        <ul id="pin-list"></ul>
+      </details>
       <section class="spread-strip" id="spread-strip" aria-label="Appears in" hidden></section>
 
       <div class="results-and-preview" id="results-and-preview">
