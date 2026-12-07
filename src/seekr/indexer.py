@@ -176,6 +176,9 @@ def _is_within(path: Path, root: Path) -> bool:
 # quick re-save picked up by the next sync or watcher event).  During a long
 # sync that keeps writing other documents, an earlier file's window can expire.
 _LAST_WRITE_META = "last_document_write_ns"
+# The ocr_mode PDFs in this index were last fully extracted with.  Absent
+# means they were indexed before OCR existed, i.e. with OCR off.
+_PDF_OCR_META = "pdf_ocr_mode"
 _RACY_WINDOW_NS = 2_000_000_000
 
 
@@ -362,6 +365,7 @@ class Indexer:
         self._resolved_roots: tuple[Path, ...] = tuple(resolved_roots)
         self._week_re = compile_week_pattern(self.cfg.week_pattern)
         self._ocr = PdfOcr.from_config(cfg)
+        self._unchanged_pdfs = 0
 
     def _compile_ignore_patterns(self) -> None:
         patterns = self.cfg.ignore_globs
@@ -385,6 +389,42 @@ class Indexer:
         resolved, _ = self._resolve(Path(path))
         target = resolved if resolved is not None else Path(path)
         return label_for(target, self._resolved_roots, self._week_re)
+
+    def _note_unchanged(self, kind: str) -> None:
+        if kind == "pdf":
+            self._unchanged_pdfs += 1
+
+    def _finish_pdf_ocr_state(
+        self, report: SyncReport, where: str, *, all_roots_seen: bool
+    ) -> None:
+        """Hint at ``seekr reindex`` when OCR is on but old PDFs were skipped.
+
+        Unchanged files are never re-extracted, so PDFs indexed while OCR was
+        off keep their old text after OCR is enabled.  The index remembers the
+        ocr_mode its PDFs were extracted with; a ``seekr reindex`` (a fresh
+        index) or a sync that reached every root without meeting such stale
+        PDFs records the current mode.
+        """
+        mode = self.cfg.ocr_mode
+        try:
+            stored = self.store.get_meta_value(_PDF_OCR_META) or "off"
+            stale = mode != "off" and stored == "off"
+            if stale and self._unchanged_pdfs:
+                count = self._unchanged_pdfs
+                message = (
+                    f'ocr_mode = "{mode}" applies only to new or changed PDFs; '
+                    f"{count} unchanged PDF(s) indexed before OCR was enabled "
+                    "were not re-read; run `seekr reindex` to OCR their scanned pages"
+                )
+                report.warnings.append((where, message))
+            elif all_roots_seen and (stored == "off") != (mode == "off"):
+                self.store.set_meta_value(_PDF_OCR_META, mode)
+        except Exception as exc:  # OCR bookkeeping must not hide the report.
+            report.warnings.append(
+                (str(self.cfg.db_path), f"could not record OCR state: {_error_text(exc)}")
+            )
+        finally:
+            self._unchanged_pdfs = 0
 
     def relabel_if_needed(self) -> bool:
         """Recompute stored labels when label-affecting configuration changed."""
@@ -442,6 +482,7 @@ class Indexer:
         self._racy_cutoff_ns = self._load_racy_cutoff()
         if self._ocr is not None:
             self._ocr.take_summary()  # Count only pages skipped during this sync.
+        self._unchanged_pdfs = 0
 
         try:
             try:
@@ -500,6 +541,9 @@ class Indexer:
             ocr_summary = self._ocr.take_summary() if self._ocr is not None else None
             if ocr_summary is not None:
                 report.warnings.append((str(first_root), ocr_summary))
+            self._finish_pdf_ocr_state(
+                report, str(first_root), all_roots_seen=len(healthy_roots) == len(roots)
+            )
             self._last_report = report
             try:
                 self.store.set_last_error_count(len(report.errors))
@@ -631,6 +675,7 @@ class Indexer:
                         and self._signature_trusted(doc)
                     ):
                         report.unchanged += 1
+                        self._note_unchanged(kind)
                         continue
 
                 prepared, outcome = self._prepare_resolved_path(
@@ -922,6 +967,7 @@ class Indexer:
                 and self._signature_trusted(doc)
             ):
                 outcome.result = "unchanged"
+                self._note_unchanged(kind)
                 return None, outcome
 
             try:
@@ -969,6 +1015,7 @@ class Indexer:
                         week=label.week,
                     )
                 outcome.result = "unchanged"
+                self._note_unchanged(kind)
                 return None, outcome
 
             try:

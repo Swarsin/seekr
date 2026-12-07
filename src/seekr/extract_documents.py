@@ -12,6 +12,8 @@ import sys
 import xml.etree.ElementTree as ET
 import zipfile
 import zlib
+from collections.abc import Callable
+from dataclasses import dataclass
 from html.parser import HTMLParser
 from pathlib import Path
 from typing import Any, BinaryIO
@@ -21,6 +23,7 @@ from .models import ExtractedUnit
 
 __all__ = [
     "OcrError",
+    "OcrProbe",
     "RapidOcr",
     "TesseractOcr",
     "available_ocr_backends",
@@ -30,6 +33,8 @@ __all__ = [
     "extract_notebook",
     "extract_org",
     "extract_pptx",
+    "load_ocr_backend",
+    "probe_ocr_backend",
     "resolve_ocr_backend",
 ]
 
@@ -784,19 +789,84 @@ def available_ocr_backends() -> dict[str, str | None]:
     return {"rapidocr": _rapidocr_location(), "tesseract": shutil.which("tesseract")}
 
 
+OcrBackendLoader = Callable[[str, str], Any]
+
+# Backends each ocr_mode tries, in order of preference.
+_OCR_CANDIDATES: dict[str, tuple[str, ...]] = {
+    "auto": ("rapidocr", "tesseract"),
+    "rapidocr": ("rapidocr",),
+    "tesseract": ("tesseract",),
+}
+
+
+@dataclass(frozen=True)
+class OcrProbe:
+    """Which OCR backend *mode* would actually run, and why others did not load."""
+
+    backend: str | None
+    location: str | None
+    failures: tuple[tuple[str, str], ...] = ()
+
+
+def load_ocr_backend(name: str, location: str) -> RapidOcr | TesseractOcr:
+    """Instantiate the installed backend *name* found at *location*."""
+    if name == "rapidocr":
+        return RapidOcr()
+    if name == "tesseract":
+        return TesseractOcr(location)
+    raise ValueError(f"unknown OCR backend {name!r}")
+
+
+def _load_first_ocr_backend(
+    mode: str, available: dict[str, str | None], load: OcrBackendLoader
+) -> tuple[Any, str | None, list[tuple[str, Exception]]]:
+    failures: list[tuple[str, Exception]] = []
+    for name in _OCR_CANDIDATES.get(mode, ()):
+        location = available.get(name)
+        if location is None:
+            continue
+        try:
+            return load(name, location), name, failures
+        except Exception as exc:  # noqa: BLE001 - try the next installed backend
+            failures.append((name, exc))
+    return None, None, failures
+
+
 def resolve_ocr_backend(mode: str) -> RapidOcr | TesseractOcr | None:
     """Load the local OCR backend selected by *mode*, or ``None`` if missing.
 
-    ``auto`` prefers rapidocr_onnxruntime and falls back to tesseract.  An
-    installed engine that fails to load raises, so callers can report why.
+    ``auto`` prefers rapidocr_onnxruntime and falls back to tesseract.  When
+    every installed candidate fails to load, the first load error is raised so
+    callers can report why.
     """
-    available = available_ocr_backends()
-    if mode in {"auto", "rapidocr"} and available["rapidocr"] is not None:
-        try:
-            return RapidOcr()
-        except Exception:
-            if mode == "rapidocr" or available["tesseract"] is None:
-                raise
-    if mode in {"auto", "tesseract"} and available["tesseract"] is not None:
-        return TesseractOcr(available["tesseract"])
-    return None
+    backend, _name, failures = _load_first_ocr_backend(
+        mode, available_ocr_backends(), load_ocr_backend
+    )
+    if backend is None and failures:
+        raise failures[0][1]
+    return backend
+
+
+def probe_ocr_backend(
+    mode: str,
+    *,
+    available: dict[str, str | None] | None = None,
+    load: OcrBackendLoader | None = None,
+) -> OcrProbe:
+    """Load backends exactly as indexing would and report what *mode* runs.
+
+    Unlike :func:`available_ocr_backends`, an installed engine that cannot be
+    instantiated (for example a broken onnxruntime) is reported as a failure
+    rather than as ready.
+    """
+    locations = available_ocr_backends() if available is None else available
+    _backend, name, failures = _load_first_ocr_backend(
+        mode, locations, load or load_ocr_backend
+    )
+    return OcrProbe(
+        backend=name,
+        location=locations.get(name) if name is not None else None,
+        failures=tuple(
+            (failed, f"{exc.__class__.__name__}: {exc}") for failed, exc in failures
+        ),
+    )

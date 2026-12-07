@@ -11,7 +11,12 @@ from typing import Literal
 
 from . import platform_info
 from .config import Config, ConfigError, default_config_path, load_config
-from .extract_documents import available_ocr_backends
+from .extract_documents import (
+    OcrBackendLoader,
+    available_ocr_backends,
+    load_ocr_backend,
+    probe_ocr_backend,
+)
 from .platform_info import Mount, is_polled_root
 from .provision import ModelAsset, assets_for, is_cached, missing_grammars
 
@@ -100,6 +105,7 @@ class DoctorProbes:
     is_wsl: Callable[[], bool] = platform_info.is_wsl
     daemon_state: Callable[[], str] = _default_daemon_state
     ocr_backends: Callable[[], dict[str, str | None]] = available_ocr_backends
+    ocr_load: OcrBackendLoader = load_ocr_backend
 
 
 def _memory_connection() -> sqlite3.Connection:
@@ -418,22 +424,25 @@ def _check_ocr(cfg: Config | None, probes: DoctorProbes) -> DoctorCheck:
             f"off (set ocr_mode in config.toml to OCR scanned PDF pages){available}",
             severity="info",
         )
-    wanted = installed if cfg.ocr_mode == "auto" else [
-        name for name in installed if name == cfg.ocr_mode
-    ]
-    if wanted:
-        name = wanted[0]
+    # Load backends the same way indexing does, so an engine that is installed
+    # but cannot start (for example a broken onnxruntime) is not reported ready.
+    probe = probe_ocr_backend(cfg.ocr_mode, available=backends, load=probes.ocr_load)
+    failed = "; ".join(f"{name} is installed but failed to load ({detail})"
+                       for name, detail in probe.failures)
+    if probe.backend is not None:
+        note = f"; {failed}" if failed else ""
         return DoctorCheck(
             "OCR",
             True,
-            f"{cfg.ocr_mode} (using {name} at {backends[name]})",
+            f"{cfg.ocr_mode} (using {probe.backend} at {probe.location}){note}",
             severity="info",
         )
-    missing = (
-        "no local OCR backend is installed"
-        if cfg.ocr_mode == "auto"
-        else f"{cfg.ocr_mode} is not installed"
-    )
+    if failed:
+        missing = failed
+    elif cfg.ocr_mode == "auto":
+        missing = "no local OCR backend is installed"
+    else:
+        missing = f"{cfg.ocr_mode} is not installed"
     return DoctorCheck(
         "OCR",
         False,

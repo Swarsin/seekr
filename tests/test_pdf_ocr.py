@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import dataclasses
 import subprocess
 import sys
 import types
@@ -13,7 +14,7 @@ import pytest
 from seekr import extract_documents
 from seekr.config import Config, ConfigError, load_config
 from seekr.doctor import DoctorProbes, run_doctor
-from seekr.extract import PdfOcr, extract
+from seekr.extract import ExtractionError, PdfOcr, extract
 from seekr.indexer import Indexer
 from test_indexer import FakeStore, RecordingEmbedder
 
@@ -472,3 +473,297 @@ def test_doctor_reports_explicit_backend_missing() -> None:
     assert not check.ok
     assert check.severity == "info"
     assert "rapidocr" in check.detail
+
+
+# -- review follow-ups ----------------------------------------------------
+
+
+def test_page_that_fails_to_load_is_skipped_with_a_warning(tmp_path: Path) -> None:
+    path = _make_pdf(
+        tmp_path / "corrupt.pdf",
+        [_words("alpha", 25), _words("beta", 25), _words("gamma", 25)],
+    )
+    real_load_page = pymupdf.Document.load_page
+
+    def flaky_load_page(document, number, *args, **kwargs):
+        if number == 1:
+            raise RuntimeError("broken page object")
+        return real_load_page(document, number, *args, **kwargs)
+
+    with mock.patch.object(pymupdf.Document, "load_page", flaky_load_page):
+        result = extract(path, "pdf", ocr=PdfOcr("auto", backend=FakeOcr()))
+
+    assert [unit.locator for unit in result.units] == ["p.1", "p.3"]
+    assert any(
+        "page 2" in warning and "broken page object" in warning
+        for warning in result.warnings
+    )
+
+
+@pytest.mark.parametrize("error", [RuntimeError("bad"), IndexError("bad index")])
+def test_page_load_failure_on_every_page_fails_closed(
+    tmp_path: Path, error: Exception
+) -> None:
+    path = _make_pdf(tmp_path / "corrupt.pdf", [_words("alpha", 25), _words("beta", 25)])
+
+    with (
+        mock.patch.object(pymupdf.Document, "load_page", side_effect=error),
+        pytest.raises(ExtractionError, match="page read error"),
+    ):
+        extract(path, "pdf", ocr=PdfOcr("auto", backend=FakeOcr()))
+
+
+def test_exact_threshold_page_is_kept_without_rendering(tmp_path: Path) -> None:
+    path = _make_pdf(
+        tmp_path / "threshold.pdf", [_words("alpha", 10), _words("beta", 12)]
+    )
+    backend = FakeOcr()
+
+    with mock.patch.object(
+        pymupdf.Page, "get_pixmap", side_effect=AssertionError("must not render")
+    ) as get_pixmap:
+        result = extract(path, "pdf", ocr=PdfOcr("auto", min_words=10, backend=backend))
+
+    get_pixmap.assert_not_called()
+    assert backend.images == []
+    assert [unit.locator for unit in result.units] == ["p.1", "p.2"]
+    assert result.warnings == []
+
+
+def test_sparse_embedded_text_is_kept_when_ocr_finds_fewer_words(tmp_path: Path) -> None:
+    embedded = _words("alpha", 5)
+    path = _make_pdf(tmp_path / "sparse.pdf", [embedded, _words("beta", 4)])
+    backend = FakeOcr(["two words", _words("ocr", 4)])
+
+    result = extract(path, "pdf", ocr=PdfOcr("auto", backend=backend))
+
+    assert [(unit.locator, " ".join(unit.text.split())) for unit in result.units] == [
+        ("p.1", embedded),
+        ("p.2", _words("beta", 4)),
+    ]
+    assert result.warnings == []
+
+
+def test_embedded_text_above_default_floor_survives_ocr_failure(tmp_path: Path) -> None:
+    embedded = _words("alpha", 25)
+    path = _make_pdf(tmp_path / "rich.pdf", [embedded])
+    backend = FakeOcr([RuntimeError("engine crashed")])
+
+    result = extract(path, "pdf", ocr=PdfOcr("auto", min_words=30, backend=backend))
+
+    assert [unit.locator for unit in result.units] == ["p.1"]
+
+
+class _FakePixmap:
+    def tobytes(self, _fmt: str) -> bytes:
+        return _PNG_SIGNATURE + b"pixels"
+
+
+class _FakePage:
+    def __init__(self, width: float, height: float) -> None:
+        self.rect = types.SimpleNamespace(width=width, height=height)
+        self.dpi: list[int] = []
+
+    def get_pixmap(self, *, dpi: int) -> _FakePixmap:
+        self.dpi.append(dpi)
+        return _FakePixmap()
+
+
+@pytest.mark.parametrize(
+    ("width", "height"),
+    [(612, 792), (595, 842), (720, 405), (960, 540), (2384, 3370), (3370, 2384)],
+    ids=["letter", "a4", "slide-16x9", "widescreen", "a0-poster", "a0-landscape"],
+)
+def test_standard_pages_render_at_exactly_200_dpi(width: float, height: float) -> None:
+    page = _FakePage(width, height)
+    notes: list[str] = []
+
+    PdfOcr("auto", backend=FakeOcr()).recognize(page, notes=notes)
+
+    assert page.dpi == [200]
+    assert notes == []
+
+
+def test_pathological_giant_page_is_capped_with_a_warning(tmp_path: Path) -> None:
+    page = _FakePage(14400, 14400)  # 200 in square, 40,000 px at 200 DPI
+    notes: list[str] = []
+
+    PdfOcr("auto", backend=FakeOcr()).recognize(page, notes=notes)
+
+    assert len(page.dpi) == 1
+    assert page.dpi[0] < 200
+    assert 14400 * page.dpi[0] / 72 <= 10_000
+    assert len(notes) == 1 and "DPI" in notes[0]
+
+
+def test_giant_page_warning_reaches_extraction_warnings(tmp_path: Path) -> None:
+    path = tmp_path / "poster.pdf"
+    document = pymupdf.open()
+    try:
+        document.new_page(width=4000, height=4000)
+        document.save(path)
+    finally:
+        document.close()
+    real_get_pixmap = pymupdf.Page.get_pixmap
+    rendered: list[int] = []
+
+    def spy_get_pixmap(page, *args, **kwargs):
+        rendered.append(kwargs["dpi"])
+        return real_get_pixmap(page, *args, **kwargs)
+
+    with mock.patch.object(pymupdf.Page, "get_pixmap", spy_get_pixmap):
+        result = extract(path, "pdf", ocr=PdfOcr("auto", backend=FakeOcr()))
+
+    assert rendered and rendered[0] < 200
+    assert any("page 1" in w and "DPI" in w for w in result.warnings)
+
+
+def _fake_rapidocr_module(engine: type) -> types.ModuleType:
+    module = types.ModuleType("rapidocr_onnxruntime")
+    module.RapidOCR = engine  # type: ignore[attr-defined]
+    return module
+
+
+class _BrokenEngine:
+    def __init__(self) -> None:
+        raise OSError("onnxruntime shared library missing")
+
+
+def test_probe_reports_rapidocr_load_failure_and_tesseract_fallback() -> None:
+    probe = extract_documents.probe_ocr_backend(
+        "auto",
+        available={"rapidocr": "/site/rapidocr", "tesseract": "/bin/tesseract"},
+        load=lambda name, location: (
+            _BrokenEngine() if name == "rapidocr" else extract_documents.TesseractOcr(location)
+        ),
+    )
+
+    assert probe.backend == "tesseract"
+    assert probe.location == "/bin/tesseract"
+    assert [name for name, _detail in probe.failures] == ["rapidocr"]
+    assert "onnxruntime shared library missing" in probe.failures[0][1]
+
+
+def test_doctor_does_not_report_unloadable_rapidocr_as_ready() -> None:
+    with mock.patch.dict(sys.modules, {"rapidocr_onnxruntime": _fake_rapidocr_module(_BrokenEngine)}):
+        check = _doctor_ocr_check(
+            Config(ocr_mode="rapidocr"), {"rapidocr": "/site/rapidocr", "tesseract": None}
+        )
+
+    assert not check.ok
+    assert "failed to load" in check.detail
+    assert "onnxruntime shared library missing" in check.detail
+
+
+def test_doctor_auto_reports_tesseract_when_rapidocr_cannot_load() -> None:
+    with mock.patch.dict(sys.modules, {"rapidocr_onnxruntime": _fake_rapidocr_module(_BrokenEngine)}):
+        check = _doctor_ocr_check(
+            Config(ocr_mode="auto"),
+            {"rapidocr": "/site/rapidocr", "tesseract": "/usr/bin/tesseract"},
+        )
+
+    assert check.ok
+    assert "using tesseract" in check.detail
+    assert "rapidocr" in check.detail and "failed to load" in check.detail
+
+
+def test_doctor_auto_with_only_unloadable_rapidocr_is_not_ready() -> None:
+    with mock.patch.dict(sys.modules, {"rapidocr_onnxruntime": _fake_rapidocr_module(_BrokenEngine)}):
+        check = _doctor_ocr_check(
+            Config(ocr_mode="auto"), {"rapidocr": "/site/rapidocr", "tesseract": None}
+        )
+
+    assert not check.ok
+    assert "failed to load" in check.detail
+
+
+def test_doctor_reports_loadable_rapidocr_ready() -> None:
+    class WorkingEngine:
+        def __call__(self, image: object):
+            return [], [0.0]
+
+    with mock.patch.dict(sys.modules, {"rapidocr_onnxruntime": _fake_rapidocr_module(WorkingEngine)}):
+        check = _doctor_ocr_check(
+            Config(ocr_mode="auto"),
+            {"rapidocr": "/site/rapidocr", "tesseract": "/usr/bin/tesseract"},
+        )
+
+    assert check.ok
+    assert "using rapidocr" in check.detail
+    assert "failed" not in check.detail
+
+
+def _reindex_hints(report) -> list[str]:
+    return [message for _path, message in report.warnings if "seekr reindex" in message]
+
+
+def test_enabling_ocr_warns_once_about_unchanged_pdfs(tmp_path: Path) -> None:
+    indexer, store, root = _indexer(tmp_path)
+    _make_pdf(root / "scan-a.pdf", [None, _words("alpha", 25)])
+    _make_pdf(root / "scan-b.pdf", [_words("beta", 25)])
+    (root / "notes.md").write_text(_words("gamma", 30), encoding="utf-8")
+    first = indexer.sync([root])
+    assert first.added == 3
+    assert _reindex_hints(first) == []
+
+    ocr_indexer = Indexer(
+        store, RecordingEmbedder(), dataclasses.replace(indexer.cfg, ocr_mode="auto")
+    )
+    with mock.patch.object(
+        extract_documents, "resolve_ocr_backend", return_value=FakeOcr()
+    ):
+        report = ocr_indexer.sync([root])
+        again = ocr_indexer.sync([root])
+
+    assert report.unchanged == 3
+    hints = _reindex_hints(report)
+    assert len(hints) == 1
+    assert "2 " in hints[0] and "PDF" in hints[0]
+    assert len(_reindex_hints(again)) == 1
+
+
+def test_no_reindex_hint_when_pdfs_were_indexed_with_ocr(tmp_path: Path) -> None:
+    indexer, _store, root = _indexer(tmp_path, ocr_mode="auto")
+    _make_pdf(root / "scan.pdf", [None, _words("alpha", 25)])
+
+    with mock.patch.object(
+        extract_documents, "resolve_ocr_backend", return_value=FakeOcr()
+    ):
+        first = indexer.sync([root])
+        second = indexer.sync([root])
+
+    assert first.added == 1
+    assert second.unchanged == 1
+    assert _reindex_hints(first) == []
+    assert _reindex_hints(second) == []
+
+
+def test_no_reindex_hint_when_ocr_is_off(tmp_path: Path) -> None:
+    indexer, _store, root = _indexer(tmp_path)
+    _make_pdf(root / "scan.pdf", [None, _words("alpha", 25)])
+
+    indexer.sync([root])
+    second = indexer.sync([root])
+
+    assert second.unchanged == 1
+    assert _reindex_hints(second) == []
+
+
+def test_ocr_state_is_not_recorded_while_a_root_is_offline(tmp_path: Path) -> None:
+    indexer, store, root = _indexer(tmp_path)
+    _make_pdf(root / "scan.pdf", [None, _words("alpha", 25)])
+    indexer.sync([root])
+
+    offline = tmp_path / "offline"
+    ocr_indexer = Indexer(
+        store, RecordingEmbedder(), dataclasses.replace(indexer.cfg, ocr_mode="auto")
+    )
+    with mock.patch.object(
+        extract_documents, "resolve_ocr_backend", return_value=FakeOcr()
+    ):
+        partial = ocr_indexer.sync([offline])
+        later = ocr_indexer.sync([root])
+
+    assert partial.errors
+    assert _reindex_hints(partial) == []
+    assert len(_reindex_hints(later)) == 1

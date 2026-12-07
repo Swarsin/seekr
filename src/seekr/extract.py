@@ -64,8 +64,9 @@ _MIN_PDF_PAGE_WORDS = 20
 _BINARY_SNIFF_BYTES = 8192
 _PDF_ERRORS = (RuntimeError, ValueError, KeyError, IndexError, TypeError)
 _OCR_DPI = 200
-# Keep the rendered image bounded for oversized pages (posters, large scans).
-_OCR_MAX_PIXELS_PER_SIDE = 6000
+# Only pathological pages (longer than 50 inches) exceed this at 200 DPI; they
+# are rendered at a lower DPI so one page cannot exhaust memory.
+_OCR_MAX_PIXELS_PER_SIDE = 10_000
 _OCR_INSTALL_HINT = (
     "install the optional rapidocr_onnxruntime package or the tesseract executable, "
     'or set ocr_mode = "off" in config.toml'
@@ -159,18 +160,23 @@ class PdfOcr:
                 self._unavailable_detail = f"{exc.__class__.__name__}: {exc}"
         return self._backend
 
-    def recognize(self, page: Any) -> str | None:
-        """Render *page* offline and return its OCR text.
+    def recognize(self, page: Any, *, notes: list[str] | None = None) -> str | None:
+        """Render *page* offline at 200 DPI and return its OCR text.
 
         Returns ``None`` when no backend is available.  Rendering and engine
-        failures propagate so the caller can report them per page.
+        failures propagate so the caller can report them per page.  When a
+        pathologically large page has to be rendered below 200 DPI, a message
+        saying so is appended to *notes*.
         """
         with self._lock:
             backend = self._resolve()
             if backend is None:
                 self._pages_without_backend += 1
                 return None
-            pixmap = page.get_pixmap(dpi=_ocr_dpi(page))
+            dpi, note = _ocr_dpi(page)
+            if note is not None and notes is not None:
+                notes.append(note)
+            pixmap = page.get_pixmap(dpi=dpi)
             image = pixmap.tobytes("png")
             return backend.recognize(image)
 
@@ -194,15 +200,22 @@ class PdfOcr:
         )
 
 
-def _ocr_dpi(page: Any) -> int:
+def _ocr_dpi(page: Any) -> tuple[int, str | None]:
+    """Return the render DPI for *page* and a note when it had to be lowered."""
     try:
-        longest_side_points = max(float(page.rect.width), float(page.rect.height))
+        width = float(page.rect.width)
+        height = float(page.rect.height)
     except (AttributeError, TypeError, ValueError):
-        return _OCR_DPI
-    if longest_side_points <= 0:
-        return _OCR_DPI
-    capped = int(_OCR_MAX_PIXELS_PER_SIDE * 72 / longest_side_points)
-    return max(1, min(_OCR_DPI, capped))
+        return _OCR_DPI, None
+    longest_side_points = max(width, height)
+    if longest_side_points * _OCR_DPI / 72 <= _OCR_MAX_PIXELS_PER_SIDE:
+        return _OCR_DPI, None
+    dpi = max(1, int(_OCR_MAX_PIXELS_PER_SIDE * 72 / longest_side_points))
+    return dpi, (
+        f"page is {width / 72:g} x {height / 72:g} inches, so it was rendered for OCR "
+        f"at {dpi} DPI instead of {_OCR_DPI} DPI to stay within "
+        f"{_OCR_MAX_PIXELS_PER_SIDE} pixels per side"
+    )
 
 
 def kind_for(path: Path) -> str | None:
@@ -403,18 +416,16 @@ def _load_pymupdf() -> ModuleType:
     return pymupdf
 
 
-def _ocr_page_text(
-    ocr: PdfOcr, page: Any, number: int, embedded: str, warnings: list[str]
-) -> str | None:
+def _ocr_page_text(ocr: PdfOcr, page: Any, number: int, warnings: list[str]) -> str:
+    """Return the stripped OCR text for *page*, or ``""`` when there is none."""
+    notes: list[str] = []
     try:
-        recognized = ocr.recognize(page)
+        recognized = ocr.recognize(page, notes=notes)
     except Exception as exc:  # noqa: BLE001 - one bad page must not stop the file
-        warnings.append(f"page {number} OCR failed: {exc}")
-        return None
-    text = (recognized or "").strip()
-    if not text or len(text.split()) <= len(embedded.split()):
-        return None
-    return text
+        recognized = None
+        notes.append(f"OCR failed: {exc}")
+    warnings.extend(f"page {number} {note}" for note in notes)
+    return (recognized or "").strip()
 
 
 def _extract_pdf(path: Path, ocr: PdfOcr | None = None) -> ExtractionResult:
@@ -448,8 +459,18 @@ def _extract_pdf(path: Path, ocr: PdfOcr | None = None) -> ExtractionResult:
     try:
         if getattr(document, "needs_pass", False):
             raise ExtractionError(f"encrypted PDF cannot be read: {path}")
-        for number, page in enumerate(document, start=1):
+        # With OCR on, a page at or above ocr_min_words keeps its embedded
+        # text even when that threshold is below the default noise floor.
+        min_words = (
+            _MIN_PDF_PAGE_WORDS if ocr is None else min(ocr.min_words, _MIN_PDF_PAGE_WORDS)
+        )
+        # Index pages explicitly: iterating a Document stops silently at the
+        # first page whose load raises IndexError, and other load errors would
+        # abort the whole file instead of skipping one corrupt page.
+        for index in range(len(document)):
+            number = index + 1
             try:
+                page = document.load_page(index)
                 page_text = (page.get_text("text") or "").strip()
             except pdf_errors as exc:
                 warning = f"page {number} could not be read: {exc}"
@@ -457,12 +478,16 @@ def _extract_pdf(path: Path, ocr: PdfOcr | None = None) -> ExtractionResult:
                 read_errors.append(warning)
                 continue
             word_count = len(page_text.split())
-            ocr_text = None
+            ocr_found_text = False
             if ocr is not None and word_count < ocr.min_words:
-                ocr_text = _ocr_page_text(ocr, page, number, page_text, warnings)
-            if ocr_text is not None:
-                page_text = ocr_text
-            elif word_count < _MIN_PDF_PAGE_WORDS:
+                ocr_text = _ocr_page_text(ocr, page, number, warnings)
+                if ocr_text:
+                    # Keep whichever reading has more words; never drop a
+                    # page that OCR found text on.
+                    ocr_found_text = True
+                    if len(ocr_text.split()) > word_count:
+                        page_text = ocr_text
+            if not ocr_found_text and word_count < min_words:
                 warnings.append(f"page {number} has no extractable text")
                 continue
             units.append(
