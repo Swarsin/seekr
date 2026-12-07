@@ -1584,14 +1584,16 @@ class WebService:
         started: float,
         *,
         spread_hits: list[object] | None = None,
+        spread_mode: str = "hybrid",
         explain: bool = False,
     ) -> SearchResult:
         took_ms = max(0.0, (time.monotonic() - started) * 1000.0)
         spread_payload: tuple[dict[str, object], ...] | None = None
         if spread_hits is not None:
-            from .spread import compute_spread, spread_to_dict
+            from .spread import compute_spread, filter_spread_hits, spread_to_dict
 
-            groups = compute_spread(spread_hits)  # type: ignore[arg-type]
+            relevant_hits = filter_spread_hits(spread_hits, spread_mode)  # type: ignore[arg-type]
+            groups = compute_spread(relevant_hits)  # type: ignore[arg-type]
             spread_payload = tuple(spread_to_dict(group) for group in groups)
         is_wsl = platform_info.is_wsl()
         mounts = platform_info.read_mounts() if is_wsl else ()
@@ -1608,8 +1610,10 @@ class WebService:
     def _spread_request(request: SearchRequest) -> SearchRequest:
         from .spread import SPREAD_CANDIDATES
 
+        # Explain data gives hybrid candidates the vector distance that the
+        # spread relevance filter compares; it never reaches the response.
         return replace(
-            request, k=SPREAD_CANDIDATES, per_file=2, rerank=False, explain=False
+            request, k=SPREAD_CANDIDATES, per_file=2, rerank=False, explain=True
         )
 
     @staticmethod
@@ -1892,7 +1896,9 @@ class WebService:
 
         empty_spread: list[object] | None = [] if request.spread else None
         if not request.query.strip():
-            return self._search_result([], started, spread_hits=empty_spread)
+            return self._search_result(
+                [], started, spread_hits=empty_spread, spread_mode=request.mode
+            )
 
         self._validate_search_filters(request)
 
@@ -1927,12 +1933,15 @@ class WebService:
                     list(daemon_hits),
                     started,
                     spread_hits=daemon_spread,
+                    spread_mode=request.mode,
                     explain=request.explain,
                 )
 
         snapshot = self._preflight_search(cfg)
         if snapshot.state in ("missing", "empty"):
-            return self._search_result([], started, spread_hits=empty_spread)
+            return self._search_result(
+                [], started, spread_hits=empty_spread, spread_mode=request.mode
+            )
 
         if request.mode == "keyword":
             try:
@@ -1940,7 +1949,11 @@ class WebService:
             except Exception as exc:
                 raise self._map_search_error(exc) from exc
             return self._search_result(
-                hits, started, spread_hits=spread_hits, explain=request.explain
+                hits,
+                started,
+                spread_hits=spread_hits,
+                spread_mode=request.mode,
+                explain=request.explain,
             )
 
         if self._model_state_for(cfg.embed_model) == "unavailable":
@@ -1954,7 +1967,11 @@ class WebService:
         except Exception as exc:
             raise self._map_search_error(exc) from exc
         return self._search_result(
-            hits, started, spread_hits=spread_hits, explain=request.explain
+            hits,
+            started,
+            spread_hits=spread_hits,
+            spread_mode=request.mode,
+            explain=request.explain,
         )
 
     def similar(self, request: SimilarRequest) -> SearchResult:
