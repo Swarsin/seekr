@@ -14,7 +14,7 @@ import typer
 
 import seekr
 
-from . import cli_index, config, setup_flow
+from . import cli_index, config, provision, setup_flow, web_config
 from .config import Config, ConfigError
 from .indexer import Indexer, SyncReport
 from .lifecycle import LifecycleError, lifecycle_lock
@@ -26,6 +26,38 @@ __all__ = ["init", "register"]
 def _fatal(message: str) -> NoReturn:
     typer.echo(f"seekr init: {message}", err=True)
     raise typer.Exit(code=1)
+
+
+def _validate_model_dir(raw_path: Path | str | None) -> Path | None:
+    if raw_path is None:
+        return None
+    candidate = Path(raw_path).expanduser()
+    if not candidate.exists():
+        _fatal(f"model directory does not exist: {candidate}")
+    if not candidate.is_dir():
+        _fatal(f"model path is not a directory: {candidate}")
+    return candidate.resolve()
+
+
+def _embedding_model_cached() -> bool:
+    assets = provision.assets_for(Config())
+    return all(
+        provision.is_cached(asset)
+        for asset in assets
+        if asset.purpose == "embedding"
+    )
+
+
+def _render_config(
+    roots: list[Path] | tuple[Path, ...],
+    *,
+    db_path: Path | None = None,
+    embed_model: Path | None = None,
+) -> str:
+    text = setup_flow.render_config(roots, db_path=db_path)
+    if embed_model is not None:
+        text += f"embed_model = {web_config.toml_string(os.fspath(embed_model))}\n"
+    return text
 
 
 def _validate_directory(raw_path: Path | str) -> Path:
@@ -191,7 +223,15 @@ def _copy_demo_course(demo_dest: Path) -> None:
         _fatal(f"cannot copy demo course to {demo_dest}: {exc}")
 
 
-def _run_demo(*, yes: bool, no_download: bool) -> None:
+def _run_demo(
+    *, yes: bool, no_download: bool, model_dir: Path | None = None
+) -> None:
+    if no_download and model_dir is None and not _embedding_model_cached():
+        _fatal(
+            "the default embedding model is not available locally; run "
+            "`seekr models pull` or pass `--model-dir /path/to/model`"
+        )
+
     data_dir = config.default_data_dir()
     demo_dest = data_dir / "demo-course"
     _copy_demo_course(demo_dest)
@@ -205,7 +245,7 @@ def _run_demo(*, yes: bool, no_download: bool) -> None:
         try:
             setup_flow.write_config(
                 cfg_path,
-                setup_flow.render_config([demo_dest]),
+                _render_config([demo_dest], embed_model=model_dir),
                 force=False,
             )
             typer.echo(f"Config written to {cfg_path}")
@@ -227,7 +267,7 @@ def _run_demo(*, yes: bool, no_download: bool) -> None:
     try:
         setup_flow.write_config(
             demo_toml,
-            setup_flow.render_config([demo_dest], db_path=demo_db),
+            _render_config([demo_dest], db_path=demo_db, embed_model=model_dir),
             force=True,
         )
         typer.echo(f"Demo config written to {demo_toml}")
@@ -258,6 +298,12 @@ def init(
         "--no-download",
         help="Skip downloading models and code grammars.",
     ),
+    model_dir: Path | None = typer.Option(
+        None,
+        "--model-dir",
+        metavar="PATH",
+        help="Use a local model directory instead of downloading the default model.",
+    ),
     demo: bool = typer.Option(
         False,
         "--demo",
@@ -275,11 +321,14 @@ def init(
     no_download_flag = no_download if isinstance(no_download, bool) else False
     demo_flag = demo if isinstance(demo, bool) else False
     force_flag = force if isinstance(force, bool) else False
+    model_dir_flag = _validate_model_dir(model_dir)
 
     if demo_flag:
         if raw_paths:
             _fatal("cannot combine PATH arguments with --demo")
-        _run_demo(yes=yes_flag, no_download=no_download_flag)
+        _run_demo(
+            yes=yes_flag, no_download=no_download_flag, model_dir=model_dir_flag
+        )
         return
 
     resolved_roots = _resolve_user_roots(raw_paths, yes=yes_flag)
@@ -308,7 +357,7 @@ def init(
         else:
             setup_flow.write_config(
                 cfg_path,
-                setup_flow.render_config(resolved_roots),
+                _render_config(resolved_roots, embed_model=model_dir_flag),
                 force=False,
             )
     except (ApiError, ConfigError, FileExistsError, OSError) as exc:

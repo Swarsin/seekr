@@ -450,6 +450,7 @@ class InitCliTests(unittest.TestCase):
 
         with (
             mock.patch.dict(os.environ, self._env(), clear=True),
+            mock.patch("seekr.provision.is_cached", return_value=True),
             mock.patch("seekr.cli_index._build_embedder", side_effect=lambda _cfg: FakeEmbedder(dim=8)),
         ):
             result = self._runner().invoke(
@@ -494,6 +495,7 @@ class InitCliTests(unittest.TestCase):
 
         with (
             mock.patch.dict(os.environ, self._env(), clear=True),
+            mock.patch("seekr.provision.is_cached", return_value=True),
             mock.patch("seekr.cli_index._build_embedder", side_effect=lambda _cfg: FakeEmbedder(dim=8)),
         ):
             result = self._runner().invoke(
@@ -532,6 +534,81 @@ class InitCliTests(unittest.TestCase):
         from seekr.cli_init import config_env_prefix
 
         self.assertIn(f'{config_env_prefix(demo_toml)}seekr search "bias variance"', result.output)
+
+    def test_init_demo_no_download_without_cached_model_writes_nothing(self) -> None:
+        from seekr.cli import app
+
+        with (
+            mock.patch.dict(os.environ, self._env(), clear=True),
+            mock.patch("seekr.provision.is_cached", return_value=False),
+            mock.patch("seekr.cli_index._build_embedder") as mock_embed,
+        ):
+            result = self._runner().invoke(
+                app, ["init", "--demo", "--yes", "--no-download"]
+            )
+
+        self.assertEqual(result.exit_code, 1, result.output)
+        self.assertIn("--model-dir", result.output)
+        self.assertIn("seekr models pull", result.output)
+        self.assertFalse((self.xdg_data / "seekr" / "demo-course").exists())
+        self.assertFalse((self.xdg_config / "seekr" / "config.toml").exists())
+        mock_embed.assert_not_called()
+
+    def test_init_demo_no_download_with_model_dir_writes_embed_model(self) -> None:
+        from seekr.cli import app
+
+        model_dir = self.base / "local-model"
+        (model_dir / "onnx").mkdir(parents=True)
+        (model_dir / "config.json").write_text("{}", encoding="utf-8")
+        (model_dir / "onnx" / "model.onnx").write_bytes(b"onnx")
+
+        with (
+            mock.patch.dict(os.environ, self._env(), clear=True),
+            mock.patch("seekr.cli_init.subprocess.run") as mock_run,
+            mock.patch(
+                "seekr.cli_index._build_embedder",
+                side_effect=lambda _cfg: FakeEmbedder(dim=8),
+            ),
+        ):
+            result = self._runner().invoke(
+                app,
+                [
+                    "init",
+                    "--demo",
+                    "--yes",
+                    "--no-download",
+                    "--model-dir",
+                    str(model_dir),
+                ],
+            )
+
+        self.assertEqual(result.exit_code, 0, result.output)
+        mock_run.assert_not_called()
+        cfg = load_config(self.xdg_config / "seekr" / "config.toml")
+        self.assertEqual(cfg.embed_model, str(model_dir.resolve()))
+        self.assertTrue((self.xdg_data / "seekr" / "demo-course").is_dir())
+
+    def test_init_model_dir_must_exist(self) -> None:
+        from seekr.cli import app
+
+        missing = self.base / "missing-model"
+        with mock.patch.dict(os.environ, self._env(), clear=True):
+            result = self._runner().invoke(
+                app,
+                [
+                    "init",
+                    "--demo",
+                    "--yes",
+                    "--no-download",
+                    "--model-dir",
+                    str(missing),
+                ],
+            )
+
+        self.assertEqual(result.exit_code, 1, result.output)
+        self.assertIn("does not exist", result.output)
+        self.assertFalse((self.xdg_data / "seekr" / "demo-course").exists())
+        self.assertFalse((self.xdg_config / "seekr" / "config.toml").exists())
 
 
 class ConfigEnvPrefixTests(unittest.TestCase):

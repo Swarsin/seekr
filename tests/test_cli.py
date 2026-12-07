@@ -4,7 +4,10 @@ from __future__ import annotations
 
 import importlib.util
 import sqlite3
+import tempfile
 import unittest
+from contextlib import nullcontext
+from pathlib import Path
 from typing import Any
 from unittest import mock
 
@@ -207,6 +210,67 @@ class CliTests(unittest.TestCase):
 
         self.assertEqual(result.exit_code, 1, result.output)
         self.assertIn("FTS5", result.output)
+
+
+@unittest.skipUnless(_HAS_TYPER, "typer is not installed")
+class SimilarValidationTests(unittest.TestCase):
+    @staticmethod
+    def _runner() -> Any:
+        from typer.testing import CliRunner
+
+        return CliRunner()
+
+    def test_similar_empty_path_is_rejected(self) -> None:
+        from seekr.cli import app
+
+        result = self._runner().invoke(app, ["similar", ""])
+
+        self.assertEqual(result.exit_code, 1, result.output)
+        self.assertIn("must not be empty", result.output)
+
+    def test_similar_whitespace_path_is_rejected(self) -> None:
+        from seekr.cli import app
+
+        result = self._runner().invoke(app, ["similar", "   "])
+
+        self.assertEqual(result.exit_code, 1, result.output)
+        self.assertIn("must not be empty", result.output)
+
+    def test_similar_directory_is_rejected(self) -> None:
+        from seekr.cli import app
+
+        with tempfile.TemporaryDirectory() as tmp:
+            result = self._runner().invoke(app, ["similar", tmp])
+
+        self.assertEqual(result.exit_code, 1, result.output)
+        self.assertIn("is a directory; pass a file", result.output)
+        self.assertNotIn("file not found and not in index", result.output)
+
+    def test_similar_explains_when_file_has_no_extractable_text(self) -> None:
+        from seekr import cli_search
+        from seekr.config import Config
+
+        with tempfile.TemporaryDirectory() as tmp:
+            empty = Path(tmp) / "empty.md"
+            empty.write_text("", encoding="utf-8")
+            cfg = Config(db_path=Path(tmp) / "index.db")
+            fake_store = mock.MagicMock()
+            fake_store.get_document_vectors.return_value = []
+            with (
+                mock.patch.object(
+                    cli_search,
+                    "_validated_store_info",
+                    return_value=(cfg.db_path, 8, "int8"),
+                ),
+                mock.patch.object(cli_search, "Store", return_value=fake_store),
+                mock.patch.object(
+                    cli_search, "lifecycle_lock", return_value=nullcontext()
+                ),
+                self.assertRaises(cli_search.SearchError) as ctx,
+            ):
+                cli_search.get_similar_hits(empty, cfg=cfg, use_service=False)
+
+        self.assertIn("no extractable", str(ctx.exception))
 
 
 if __name__ == "__main__":
