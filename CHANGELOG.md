@@ -8,6 +8,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- Extraction for HTML (`.html`/`.htm`), LaTeX (`.tex`) and Org (`.org`) files, plus
+  `.gitignore` rules when indexing a folder that is a Git repository.
+- Optional offline PDF OCR for scanned pages, controlled by `ocr_mode` and
+  `ocr_min_words`, using RapidOCR or Tesseract; `seekr doctor` reports the
+  selected backend and how to install one.
+- Course material-type labels inferred from folder and file names (`lecture`,
+  `notes`, `past_paper`, `coursework`, `lab`).
+- Weekly TF-IDF topic map (`GET /api/topics`) with key terms per module and week.
+- Pinned study topics (`GET`/`POST`/`DELETE /api/pins`) with a **Pinned topics**
+  strip that shows which modules and weeks currently match each saved query.
+- MCP `get_section` and `list_modules` tools, and a `seekr://modules` resource
+  exposing the same module listing.
+- `SEEKR_DATA_DIR` to relocate the index database and `seekr init --model-dir`
+  to use a local model directory instead of downloading one.
 - Desktop packaging groundwork: offline PyInstaller one-directory build,
   explicit bundled BGE pooling resources, isolated frozen index/search/EOF
   smoke script and a fail-closed artifact size gate.
@@ -20,6 +34,40 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   acceptance is still pending; this is not a desktop release.
 - Course setup wizard, Settings and keyboard quick-search flows in the existing
   web UI, with behavioral JavaScript regression tests and dark-mode support.
+
+### Changed
+- HTML, LaTeX and Org files are indexed under the existing Markdown kind, so
+  `--kind markdown` includes them.
+- OCR stays off by default (`ocr_mode = "off"`), so indexing behaviour is
+  unchanged unless you opt in with `ocr_mode` and `ocr_min_words`.
+
+### Fixed
+- The web preview is a split beside the results at the desktop window's default
+  1100×760 size and a slide-over drawer with a backdrop below 860px; Close,
+  Escape, or a backdrop click dismisses it and returns focus to the card.
+- The masthead status badge is a compact popover: it summarises index state and
+  opens the full **Index status** panel, which closes on Escape, **Close**, or
+  an outside click.
+- The `/quick` combobox uses a compact Spotlight-style layout with two-line
+  result rows, debounced updates, keyboard selection, and Enter to preview.
+- Result cards use a stacked hierarchy (course/type/locator pills, file name,
+  full path, then snippet) with clearer snippet spacing.
+- Search controls update reactively, and a hybrid search with no exact-word
+  matches shows a low-confidence hint with a **Try Exact words** shortcut.
+- **Appears in** chips list only modules and weeks with matching passages, so
+  there are no `other: other` rows or chips that lead to zero results.
+- `seekr init --demo --no-download` checks for a cached model before writing
+  anything, so a failed offline setup leaves no demo course or config behind.
+- `seekr similar` explains empty, directory, and unextractable targets instead
+  of failing without guidance.
+- PDF extraction isolates page read errors, so one corrupt page no longer fails
+  the whole document.
+
+### Performance
+- FTS5 searches use a tiered all-term to any-term query backoff, roughly
+  halving long conversational keyword p50 latency, with bounded offline
+  `did_you_mean` spelling suggestions for words missing from the index.
+- The frozen desktop sidecar drops about 9 MB of unused build and test tooling.
 
 ## [0.3.1] - 2026-12-06
 
