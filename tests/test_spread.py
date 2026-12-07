@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import unittest
 
-from seekr.models import Hit
+from seekr.models import Hit, HitExplain
 from seekr.spread import (
     SPREAD_CANDIDATES,
     SPREAD_RELATIVE_MARGIN,
@@ -24,6 +24,7 @@ def _hit(
     score: float | None = None,
     snippet: str = "topic match",
     highlights: tuple[tuple[int, int], ...] = (),
+    vector_distance: float | None = None,
 ) -> Hit:
     return Hit(
         chunk_id=chunk_id,
@@ -33,6 +34,9 @@ def _hit(
         snippet=snippet,
         score=1.0 / max(1, chunk_id) if score is None else score,
         kind="markdown",
+        explain=(
+            None if vector_distance is None else HitExplain(vector_distance=vector_distance)
+        ),
         module=module,
         week=week,
         highlights=highlights,
@@ -189,7 +193,7 @@ class FilterSpreadHitsTests(unittest.TestCase):
         ]
         self.assertEqual(filter_spread_hits(candidates, "keyword"), candidates[:2])
 
-    def test_hybrid_rrf_ranks_higher_is_better(self) -> None:
+    def test_hybrid_without_vector_distances_ranks_fused_scores(self) -> None:
         candidates = [
             _hit(1, "ml", 2, score=0.032),
             _hit(2, "ml", 3, score=0.031),
@@ -236,19 +240,36 @@ class FilterSpreadHitsTests(unittest.TestCase):
     def test_empty_candidates_return_no_spread(self) -> None:
         self.assertEqual(filter_spread_hits([], "vector"), [])
 
-    def test_uncategorised_best_score_does_not_anchor_the_margin(self) -> None:
-        # A root-level file (like SOURCES.md) scoring best must not set the
-        # relative threshold that categorised course hits are measured against.
-        root = _hit(1, None, None, score=0.10)
-        week2 = _hit(2, "ml", 2, score=0.20)
-        week3 = _hit(3, "ml", 3, score=0.205)
-        tail = _hit(4, "ds", 1, score=0.60)
-        candidates = [root, week2, week3, tail]
-        self.assertEqual(filter_spread_hits(candidates, "vector"), [week2, week3])
-        self.assertEqual(
-            [(g.module, g.week) for g in compute_spread(filter_spread_hits(candidates, "vector"))],
-            [("ml", 2), ("ml", 3)],
+    def test_root_best_score_anchors_the_margin(self) -> None:
+        # A query matching only a root-level file (like SOURCES.md) must not
+        # re-anchor the margin onto the unrelated course hits ranked below it.
+        cases = (
+            ("vector", 0.10, (0.50, 0.505, 0.51)),
+            ("keyword", -4.0, (-1.0, -0.99, -0.98)),
+            ("hybrid", 0.0328, (0.0161, 0.0159, 0.0156)),
         )
+        for mode, root_score, tail_scores in cases:
+            with self.subTest(mode=mode):
+                root = _hit(
+                    1,
+                    None,
+                    None,
+                    score=root_score,
+                    snippet="zettelkasten",
+                    highlights=((0, 12),),
+                )
+                tail = [
+                    _hit(2, "cooking", 1, score=tail_scores[0]),
+                    _hit(3, "painting", 2, score=tail_scores[1]),
+                    _hit(4, "fitness", 1, score=tail_scores[2]),
+                ]
+                self.assertEqual(filter_spread_hits([root, *tail], mode), [])
+
+    def test_course_hits_near_a_root_best_score_survive(self) -> None:
+        root = _hit(1, None, None, score=0.20)
+        close = _hit(2, "ml", 2, score=0.205)
+        tail = _hit(3, "ds", 1, score=0.60)
+        self.assertEqual(filter_spread_hits([root, close, tail], "vector"), [close])
 
     def test_uncategorised_terms_do_not_raise_the_lexical_bar(self) -> None:
         # A root-level file matching every query term must not force course
@@ -270,6 +291,135 @@ class FilterSpreadHitsTests(unittest.TestCase):
     def test_only_uncategorised_candidates_return_no_spread(self) -> None:
         candidates = [_hit(1, None, None, score=0.1), _hit(2, None, None, score=0.2)]
         self.assertEqual(filter_spread_hits(candidates, "vector"), [])
+
+
+class StopwordSpreadTests(unittest.TestCase):
+    def test_stopword_matches_are_not_lexical_evidence(self) -> None:
+        # For "what is dijkstra" only the topic-bearing term is evidence.
+        topic = _hit(
+            1,
+            "ds",
+            3,
+            score=0.0328,
+            snippet="what is dijkstra",
+            highlights=((0, 4), (5, 7), (8, 16)),
+        )
+        filler = [
+            _hit(
+                2,
+                "ml",
+                1,
+                score=0.0290,
+                snippet="what is a gradient",
+                highlights=((0, 4), (5, 7)),
+            ),
+            _hit(
+                3,
+                "logic",
+                1,
+                score=0.0271,
+                snippet="it is what it is",
+                highlights=((3, 5), (6, 10), (14, 16)),
+            ),
+        ]
+        self.assertEqual(filter_spread_hits([topic, *filler], "hybrid"), [topic])
+
+    def test_stopwords_do_not_raise_the_lexical_bar(self) -> None:
+        # Stopwords matched next to the topic term must not turn a
+        # single-topic query into a multi-term one.
+        top = _hit(
+            1,
+            "ds",
+            3,
+            score=0.0328,
+            snippet="what is dijkstra",
+            highlights=((0, 4), (5, 7), (8, 16)),
+        )
+        later = _hit(
+            2,
+            "ds",
+            5,
+            score=0.0150,
+            snippet="dijkstra revisited",
+            highlights=((0, 8),),
+        )
+        self.assertEqual(filter_spread_hits([top, later], "hybrid"), [top, later])
+
+    def test_common_english_stopwords_are_ignored(self) -> None:
+        stopwords = (
+            "what", "is", "are", "the", "a", "an", "of", "in", "on", "to", "for",
+            "and", "or", "how", "why", "when", "where", "who", "be", "was", "were",
+            "with", "by", "from", "at", "this", "that", "it", "as", "do", "does",
+            "can",
+        )
+        top = _hit(1, "ml", 2, score=0.20)
+        for word in stopwords:
+            with self.subTest(word=word):
+                mention = _hit(
+                    2,
+                    "ds",
+                    1,
+                    score=0.90,
+                    snippet=word,
+                    highlights=((0, len(word)),),
+                )
+                self.assertEqual(filter_spread_hits([top, mention], "vector"), [top])
+
+    def test_topic_terms_beside_stopwords_still_count(self) -> None:
+        top = _hit(1, "ml", 2, score=0.20)
+        mention = _hit(
+            2,
+            "ds",
+            1,
+            score=0.90,
+            snippet="what is entropy",
+            highlights=((0, 4), (5, 7), (8, 15)),
+        )
+        self.assertEqual(filter_spread_hits([top, mention], "vector"), [top, mention])
+
+
+class HybridVectorDistanceTests(unittest.TestCase):
+    def test_hybrid_compares_vector_distances_not_fused_ranks(self) -> None:
+        # Stopword keyword matches lift an unrelated chunk to a fused score
+        # just below the best one; only its vector distance tells it apart.
+        top = _hit(1, "ml", 2, score=0.0328, vector_distance=0.40)
+        close = _hit(2, "ml", 3, score=0.0161, vector_distance=0.41)
+        inflated = _hit(
+            3,
+            "ds",
+            1,
+            score=0.0323,
+            vector_distance=0.60,
+            snippet="what is this",
+            highlights=((0, 4), (5, 7), (8, 12)),
+        )
+        self.assertEqual(
+            filter_spread_hits([top, close, inflated], "hybrid"), [top, close]
+        )
+
+    def test_hybrid_keyword_only_candidates_need_a_topic_match(self) -> None:
+        top = _hit(1, "ml", 2, score=0.0328, vector_distance=0.40)
+        matched = _hit(2, "ml", 4, score=0.0164, highlights=((0, 5),))
+        unmatched = _hit(3, "ds", 1, score=0.0325)
+        self.assertEqual(
+            filter_spread_hits([top, matched, unmatched], "hybrid"), [top, matched]
+        )
+
+    def test_hybrid_root_vector_distance_anchors_the_margin(self) -> None:
+        root = _hit(
+            1,
+            None,
+            None,
+            score=0.0328,
+            vector_distance=0.30,
+            snippet="zettelkasten",
+            highlights=((0, 12),),
+        )
+        tail = [
+            _hit(2, "cooking", 1, score=0.0161, vector_distance=0.50),
+            _hit(3, "painting", 2, score=0.0159, vector_distance=0.505),
+        ]
+        self.assertEqual(filter_spread_hits([root, *tail], "hybrid"), [])
 
 
 if __name__ == "__main__":

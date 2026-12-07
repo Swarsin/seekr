@@ -22,9 +22,25 @@ __all__ = [
 SPREAD_CANDIDATES = 30
 
 # Spread candidates must score within this fraction of the best candidate
-# score (in the search mode's ranking direction) to count as relevant without
-# a strong lexical match of the query.
+# score to count as relevant without a lexical match of the query's topic.
 SPREAD_RELATIVE_MARGIN = 0.05
+
+# Function words and numerals carry no topic, so a passage matching only these
+# is not about the query.  The last row is what the tokeniser leaves of
+# contractions such as "what's" or "don't".  Highlights are matched on stems,
+# so stopwords are recognised the same way.
+_STOPWORD_STEMS = frozenset(
+    stem_terms(
+        "a about all also am an and any are as at be because been being between "
+        "but by can could did do does doing for from had has have having he her "
+        "here hers him his how i if in into is it its may me might must my no nor "
+        "not of on or our ours shall she should so some such than that the their "
+        "theirs them then there these they this those to too us was we were what "
+        "when where which while who whom whose why will with would you your yours "
+        "one two three four five six seven eight nine ten "
+        "d ll m re s t ve"
+    )
+)
 
 
 @dataclass(frozen=True)
@@ -37,51 +53,77 @@ class SpreadGroup:
     chunk_ids: tuple[int, ...]
 
 
-def _highlighted_terms(hit: Hit) -> set[str]:
-    """Return the distinct stemmed query terms highlighted in ``hit``."""
+def _matched_terms(hit: Hit) -> set[str]:
+    """Return the distinct topic-bearing query terms highlighted in ``hit``."""
     terms: set[str] = set()
     snippet = str(hit.snippet)
     for start, end in hit.highlights:
         terms.update(stem_terms(snippet[start:end]))
-    return terms
+    return terms - _STOPWORD_STEMS
+
+
+def _closeness_scores(hits: Sequence[Hit], mode: str) -> list[float | None]:
+    """Return one lower-is-better relevance score per hit, ``None`` without one.
+
+    ``keyword`` (BM25) and ``vector`` (distance) scores already rank lower
+    first.  A ``hybrid`` score is a reciprocal-rank fusion: it only encodes
+    rank positions, and keyword matches on stopwords inflate it.  Hybrid hits
+    are therefore compared on the vector distance in their explain data, and a
+    hit found by keyword alone has no score.  When no hit carries a vector
+    distance the fused score is used, negated to rank lower first.
+    """
+    if mode != "hybrid":
+        return [float(hit.score) for hit in hits]
+    distances = [
+        None if hit.explain is None else hit.explain.vector_distance for hit in hits
+    ]
+    if any(distance is not None for distance in distances):
+        return distances
+    return [-float(hit.score) for hit in hits]
 
 
 def filter_spread_hits(spread_hits: Sequence[Hit], mode: str) -> list[Hit]:
-    """Keep the spread candidates that are genuinely relevant to the query.
+    """Keep the course candidates that are genuinely relevant to the query.
 
-    A candidate survives when it matches enough of the query lexically or
-    scores within ``SPREAD_RELATIVE_MARGIN`` of the best candidate score for
-    *mode* (``keyword`` and ``vector`` rank lower scores first, ``hybrid``
-    ranks higher scores first).  When any candidate matches several distinct
-    query terms, a single incidental term mention is no longer enough on its
-    own: such candidates must also score within the margin.  Appearing among
-    the displayed top-``k`` hits never bypasses this check, so unrelated
+    A candidate is relevant on either kind of evidence:
+
+    * lexical -- its snippet highlights topic-bearing query terms; stopwords
+      such as ``what`` or ``is`` never count.  When any course candidate
+      matches several distinct terms, a single incidental mention is no longer
+      enough on its own.
+    * score -- it scores within ``SPREAD_RELATIVE_MARGIN`` of the best
+      candidate for *mode* (see :func:`_closeness_scores`).
+
+    Appearing among the displayed top-``k`` hits is not evidence, so unrelated
     vector-tail hits never become spread chips.
 
-    Root-level files without a module or a week are dropped first: they never
-    form a spread group, so they must not set the best score or the lexical
-    bar that categorised course hits are measured against.
+    Root-level files without a module or a week never form a spread group and
+    are not returned, but they still take part in the best score: when the
+    query only matches such a file, the unrelated course candidates ranked far
+    below it must not pass as the top cluster.  They do not raise the lexical
+    bar, so course candidates that mention the topic survive next to a
+    root-level file that matches every query term.
     """
-    spread_hits = [
-        hit for hit in spread_hits if hit.module is not None or hit.week is not None
-    ]
     if not spread_hits:
         return []
 
-    lower_is_better = mode in ("keyword", "vector")
-    scores = [float(hit.score) for hit in spread_hits]
-    best = min(scores) if lower_is_better else max(scores)
-    tolerance = SPREAD_RELATIVE_MARGIN * abs(best)
-    matched_terms = [_highlighted_terms(hit) for hit in spread_hits]
+    scores = _closeness_scores(spread_hits, mode)
+    best = min(score for score in scores if score is not None)
+    limit = best + SPREAD_RELATIVE_MARGIN * abs(best)
+
+    course = [
+        (hit, score)
+        for hit, score in zip(spread_hits, scores)
+        if hit.module is not None or hit.week is not None
+    ]
+    matched_terms = [_matched_terms(hit) for hit, _ in course]
     required_terms = 2 if any(len(terms) > 1 for terms in matched_terms) else 1
 
-    kept: list[Hit] = []
-    for hit, terms in zip(spread_hits, matched_terms):
-        score = float(hit.score)
-        within = score <= best + tolerance if lower_is_better else score >= best - tolerance
-        if len(terms) >= required_terms or within:
-            kept.append(hit)
-    return kept
+    return [
+        hit
+        for (hit, score), terms in zip(course, matched_terms)
+        if len(terms) >= required_terms or (score is not None and score <= limit)
+    ]
 
 
 def compute_spread(hits: Sequence[Hit]) -> list[SpreadGroup]:

@@ -1610,8 +1610,10 @@ class WebService:
     def _spread_request(request: SearchRequest) -> SearchRequest:
         from .spread import SPREAD_CANDIDATES
 
+        # Explain data gives hybrid candidates the vector distance that the
+        # spread relevance filter compares; it never reaches the response.
         return replace(
-            request, k=SPREAD_CANDIDATES, per_file=2, rerank=False, explain=False
+            request, k=SPREAD_CANDIDATES, per_file=2, rerank=False, explain=True
         )
 
     @staticmethod

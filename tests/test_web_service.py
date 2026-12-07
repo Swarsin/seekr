@@ -1807,6 +1807,136 @@ def test_search_spread_keeps_course_groups_when_root_file_scores_best(
             ], mode
 
 
+_UNRELATED_MODULES = {
+    "cooking/week1/knives.md": "pinch grip, guiding hand, and blade sharpening.\n",
+    "cooking/week2/sauces.md": "brown stock, mirepoix, and slow reduction.\n",
+    "painting/week1/colour.md": "complementary hues, warm primaries, and scrap tests.\n",
+    "fitness/week1/warmup.md": "light cardio, dynamic stretches, and hip mobility.\n",
+}
+
+
+def test_search_spread_empty_when_only_a_root_file_matches(tmp_path: Path) -> None:
+    # The topic lives only in a root-level file, so the unrelated course
+    # modules ranked below it must not become spread chips.
+    docs = _root(tmp_path)
+    _write_docs(
+        docs,
+        {"SOURCES.md": "zettelkasten archive provenance.\n", **_UNRELATED_MODULES},
+    )
+    config_path = _write_config(tmp_path, roots=[docs])
+    embedder = FakeEmbedder(dim=64)
+
+    with _service(config_path, tmp_path, embedder_factory=lambda _cfg: embedder) as service:
+        job = _wait_job(service, service.start_index())
+        assert job.state == "succeeded"
+
+        for mode in ("keyword", "vector", "hybrid"):
+            res = service.search(
+                SearchRequest("zettelkasten", mode=mode, k=4, per_file=1, spread=True)
+            )
+            assert res.hits[0].module is None, mode
+            if mode != "keyword":
+                assert any(hit.module is not None for hit in res.hits), mode
+            assert res.spread == (), mode
+
+
+def test_search_spread_ignores_stopword_matches(tmp_path: Path) -> None:
+    # "what is dijkstra" must only follow the topic-bearing term: modules that
+    # merely share "what is" earn no chip, and a later week that mentions the
+    # topic without the question words keeps its chip.
+    docs = _root(tmp_path)
+    _write_docs(
+        docs,
+        {
+            "algorithms/week3/shortest-paths.md": "what is dijkstra.\n",
+            "algorithms/week5/routing.md": "link state routing runs dijkstra on every router.\n",
+            "cooking/week1/knives.md": "what is the best grip for a paring knife.\n",
+            "painting/week2/composition.md": "what is left out matters as much as what is put in.\n",
+            "fitness/week1/warmup.md": "what is important is consistency.\n",
+            "logic/week1/tables.md": "a truth table shows what a formula is worth.\n",
+        },
+    )
+    config_path = _write_config(tmp_path, roots=[docs])
+    embedder = FakeEmbedder(dim=64)
+
+    with _service(config_path, tmp_path, embedder_factory=lambda _cfg: embedder) as service:
+        job = _wait_job(service, service.start_index())
+        assert job.state == "succeeded"
+
+        for mode in ("keyword", "vector", "hybrid"):
+            res = service.search(
+                SearchRequest("what is dijkstra", mode=mode, k=3, per_file=1, spread=True)
+            )
+            assert res.spread is not None
+            spread = res.to_dict()["spread"]
+            assert [(g["module"], g["week"], g["first"]) for g in spread] == [
+                ("algorithms", 3, True),
+                ("algorithms", 5, False),
+            ], mode
+
+
+def test_search_spread_ignores_stopword_inflated_ranks(tmp_path: Path) -> None:
+    # A module sharing only "what is" with the query ranks second in both
+    # retrievers, right behind the root-level file that holds the topic.
+    docs = _root(tmp_path)
+    _write_docs(
+        docs,
+        {
+            "SOURCES.md": "what is zettelkasten.\n",
+            "painting/week2/composition.md": "what is composition.\n",
+            **_UNRELATED_MODULES,
+        },
+    )
+    config_path = _write_config(tmp_path, roots=[docs])
+    embedder = FakeEmbedder(dim=64)
+
+    with _service(config_path, tmp_path, embedder_factory=lambda _cfg: embedder) as service:
+        job = _wait_job(service, service.start_index())
+        assert job.state == "succeeded"
+
+        for mode in ("keyword", "vector", "hybrid"):
+            res = service.search(
+                SearchRequest("what is zettelkasten", mode=mode, k=4, per_file=1, spread=True)
+            )
+            assert [(hit.module, hit.week) for hit in res.hits[:2]] == [
+                (None, None),
+                ("painting", 2),
+            ], mode
+            assert res.spread == (), mode
+
+
+def test_search_spread_candidates_request_explain_data(tmp_path: Path) -> None:
+    docs = _root(tmp_path)
+    _write_docs(docs, {"alpha/week1/fundamentals.md": "entropy fundamentals.\n"})
+    config_path = _write_config(tmp_path, roots=[docs])
+    embedder = FakeEmbedder(dim=64)
+    calls: list[dict[str, object]] = []
+
+    def local_search(query, **kwargs):
+        calls.append(kwargs)
+        return get_hits(query, **kwargs)
+
+    with _service(
+        config_path,
+        tmp_path,
+        embedder_factory=lambda _cfg: embedder,
+        local_search=local_search,
+    ) as service:
+        job = _wait_job(service, service.start_index())
+        assert job.state == "succeeded"
+
+        res = service.search(
+            SearchRequest("entropy", mode="hybrid", k=1, per_file=1, spread=True)
+        )
+        # Only the spread candidates carry explain data; the returned hits
+        # stay as requested.
+        assert [call["explain"] for call in calls] == [False, True]
+        assert "explain" not in res.to_dict()["hits"][0]
+        assert res.to_dict()["spread"] == [
+            {"module": "alpha", "week": 1, "first": True, "chunk_ids": [1]},
+        ]
+
+
 def test_hit_dto_location_windows_on_wsl(tmp_path: Path) -> None:
     config_path = _write_config(tmp_path)
     hits = [
