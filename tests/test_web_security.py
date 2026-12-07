@@ -810,7 +810,7 @@ def test_oversized_bodies_are_413_before_any_backend_call() -> None:
             body=limit_exact,
         )
         assert response.status == 200  # exactly the limit is accepted
-        assert set(response.json()) == {"hits", "took_ms"}
+        assert set(response.json()) == {"hits", "took_ms", "did_you_mean"}
         assert backend.calls == ["search"]  # and never before the body is accepted
 
 
@@ -984,7 +984,7 @@ def test_lone_json_surrogates_are_invalid_requests_not_500() -> None:
             body=b'{"query": "\\ud83d\\ude00"}',
         )
         assert accepted.status == 200
-        assert set(accepted.json()) == {"hits", "took_ms"}
+        assert set(accepted.json()) == {"hits", "took_ms", "did_you_mean"}
 
 
 def test_backend_surrogates_are_json_escaped_not_500() -> None:

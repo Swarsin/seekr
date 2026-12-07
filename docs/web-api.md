@@ -182,8 +182,8 @@ diagnosable security rule, not a missing-token accident.
 | `GET /api/preview?chunk=<id>` | Token; no body; exact query `chunk=<^[1-9]\d{0,18}$>` | `200 {chunk, kind, path, locator, location, text, page_image}` | `400 invalid_request`, `403 forbidden`, `404 not_found`, `405 method_not_allowed`, `409 busy`, `409 config_invalid`, `409 incompatible_index`, `500 internal_error`, `503 index_unavailable` |
 | `GET /api/preview/page?chunk=<id>` | Token; no body; exact query `chunk=<^[1-9]\d{0,18}$>` | `200` raw `image/png` bytes (`Content-Type: image/png`, `Cache-Control: no-store`, `X-Content-Type-Options: nosniff`, no CORS) | `400 invalid_request`, `403 forbidden`, `404 not_found`, `405 method_not_allowed`, `409 busy`, `409 config_invalid`, `409 incompatible_index`, `500 internal_error`, `503 index_unavailable` |
 | `POST /api/open` | Token; no query; JSON `{chunk: int}` (`> 0`, strict integer, no unknown keys) | `200 {opened: true}` | `400 invalid_request`, `403 forbidden`, `404 not_found`, `405 method_not_allowed`, `409 busy`, `409 config_invalid`, `409 incompatible_index`, `413 payload_too_large`, `415 unsupported_media_type`, `500 internal_error`, `503 index_unavailable` |
-| `POST /api/search` | Token; no query; JSON `{query, mode?, k?, per_file?, path?, kind?, since?, module?, week?, spread?, rerank?, explain?}`; `rerank` and `explain` are strict booleans (default `false`); `rerank: true` with `mode: "keyword"` is `400 invalid_request` | `200 {hits: Hit[], took_ms: number, spread?: SpreadGroup[]}`; each hit carries an `explain` object only when `explain` was requested; runs concurrently with index jobs and watcher writes | `400 invalid_request`, `403 forbidden`, `405 method_not_allowed`, `409 busy` (shutting down; hybrid/vector during a model download; keyword lock/busy wait), `409 incompatible_index`, `409 config_invalid`, `413 payload_too_large`, `415 unsupported_media_type`, `500 internal_error`, `503 index_unavailable`, `503 model_unavailable`, `503 daemon_failure` |
-| `POST /api/similar` | Token; no query; JSON `{path: string (absolute), k?, per_file?, path_prefix?, kind?, since?, module?, week?}`; `k` 1-50 (default 10), `per_file` 1-10 (default 1), filters as for search | `200 {hits: Hit[], took_ms: number}`; hits similar to the file at `path` (the file itself is excluded); runs concurrently with index jobs and watcher writes | `400 invalid_request`, `403 forbidden`, `405 method_not_allowed`, `409 busy` (shutting down or during a model download), `409 incompatible_index`, `409 config_invalid`, `413 payload_too_large`, `415 unsupported_media_type`, `500 internal_error`, `503 index_unavailable` |
+| `POST /api/search` | Token; no query; JSON `{query, mode?, k?, per_file?, path?, kind?, since?, module?, week?, material?, spread?, rerank?, explain?}`; `rerank` and `explain` are strict booleans (default `false`); `rerank: true` with `mode: "keyword"` is `400 invalid_request`; `material` is a material type or `null` | `200 {hits: Hit[], took_ms: number, did_you_mean: string[], spread?: SpreadGroup[]}`; every hit carries `material_type` (string or `null`); each hit carries an `explain` object only when `explain` was requested; runs concurrently with index jobs and watcher writes | `400 invalid_request`, `403 forbidden`, `405 method_not_allowed`, `409 busy` (shutting down; hybrid/vector during a model download; keyword lock/busy wait), `409 incompatible_index`, `409 config_invalid`, `413 payload_too_large`, `415 unsupported_media_type`, `500 internal_error`, `503 index_unavailable`, `503 model_unavailable`, `503 daemon_failure` |
+| `POST /api/similar` | Token; no query; JSON `{path: string (absolute), k?, per_file?, path_prefix?, kind?, since?, module?, week?, material?}`; `k` 1-50 (default 10), `per_file` 1-10 (default 1), filters as for search, including `material` with the same validation and bounded over-fetch | `200 {hits: Hit[], took_ms: number}` (exactly these keys: no `did_you_mean`, since there are no typed words, and no `spread`); every hit carries `material_type`; hits similar to the file at `path` (the file itself is excluded); runs concurrently with index jobs and watcher writes | `400 invalid_request`, `403 forbidden`, `405 method_not_allowed`, `409 busy` (shutting down or during a model download), `409 incompatible_index`, `409 config_invalid`, `413 payload_too_large`, `415 unsupported_media_type`, `500 internal_error`, `503 index_unavailable` |
 | `POST /api/shutdown` | Token; no query; JSON exactly `{}` | `202 {stopping: true}`; the process stops after the response is sent | `400 invalid_request`, `403 forbidden`, `405 method_not_allowed`, `413 payload_too_large`, `415 unsupported_media_type`, `500 internal_error` |
 | `POST /api/index/paths` | Token; no query; JSON `{paths: string[]}`; 1-50 absolute path strings of at most 4,096 UTF-8 bytes each; every path must exist | `202 {job_id: string}`; an `index` job that indexes only those files/directories | `400 invalid_request`, `403 forbidden`, `405 method_not_allowed`, `409 busy`, `409 daemon_active`, `409 incompatible_index`, `409 config_invalid`, `413 payload_too_large`, `415 unsupported_media_type`, `500 internal_error`, `503 index_unavailable`, `503 model_unavailable` |
 | `POST /api/model/check` | Token; no query; JSON exactly `{}` | `202 {job_id: string}`; job result arrives through the job endpoint | `400 invalid_request`, `403 forbidden`, `405 method_not_allowed`, `409 busy`, `409 config_invalid`, `413 payload_too_large`, `415 unsupported_media_type`, `500 internal_error` |
@@ -441,6 +441,16 @@ Config-write safety details are part of the contract:
   (default null), and `week` is an optional week number (`"4"`) or inclusive
   range (`"3-5"`, default null). Invalid filter values or unknown/ambiguous
   modules are `400 invalid_request`.
+- `material` is an optional material type (default null): `past_paper`,
+  `coursework`, `lab`, `lecture`, or `notes`. Matching ignores case, and
+  spaces, hyphens and underscores are interchangeable (`"Past paper"` is
+  `past_paper`). Any other string, an empty string, or a non-string is
+  `400 invalid_request` with `fields.material`. When set, the search retrieves
+  a bounded candidate pool (`max(40, 4 × k)`, at most 200 hits, same mode,
+  filters and `per_file`), keeps hits whose inferred material type matches,
+  and returns at most `k` of them in the original order. The `spread`
+  candidates are filtered the same way. `POST /api/similar` accepts the same
+  `material` field with the same validation, pool, and ordering.
 - `spread` is an optional boolean (default `false`; non-booleans including
   `null` are `400 invalid_request`). When `true`, the response includes a
   `spread` array of `{module, week, first, chunk_ids}` groups summarizing where
@@ -451,9 +461,19 @@ Config-write safety details are part of the contract:
 - Preserve result ordering from `Searcher`/`get_hits`. Serialize `Hit` fields
   `chunk_id`, `path`, `locator`, `loc_start`, `snippet`, `score`, `kind`,
   `module`, `week`, `highlights` (`number[][]` of `[start, end]` character
-  offsets into `snippet`), `location`, and `posix_location`; omit `explain`
+  offsets into `snippet`), `location`, `posix_location`, and `material_type`
+  (`past_paper`, `coursework`, `lab`, `lecture`, `notes`, or `null`, inferred
+  from the folder and file names below the hit's configured root, or from the
+  file name alone when no root contains it); omit `explain`
   entirely (do not emit `explain: null`). Do not mislabel scores as confidence
   percentages. Rerank/explain controls are out of scope.
+- `did_you_mean` is always present: a list of alternative spellings of the
+  query, best first (at most three). It is filled only by a local search whose
+  keyword retrieval matched nothing for the typed words on a non-empty index;
+  when a single correction exists, its keyword matches are already used for
+  the hits. It is `[]` for a blank query, a missing or empty index, and a
+  daemon reply. `POST /api/similar` responses never include the field.
+  Clients may offer each entry as a new query.
 - `took_ms` is the server-measured search duration, excluding HTTP body parsing
   and response writing. It is a number, not a formatted string.
 - Keyword search bypasses the engine lane with the true read-only path below
@@ -964,11 +984,13 @@ must respect the lane, daemon, read-only, and lifecycle rules above.
 DTOs are frozen dataclasses with `to_dict()` methods:
 
 - `HitDTO(chunk_id, path, locator, loc_start, snippet, score, kind,
-  module=None, week=None, highlights=(), location="", posix_location="")`;
+  module=None, week=None, highlights=(), location="", posix_location="",
+  explain=None, material_type=None)`;
   `highlights` is `tuple[tuple[int, int], ...]` and serializes to `number[][]`
   of `[start, end]` offsets; `location` is the human-readable display location
   (Windows drive path when on WSL and mounted from a drive letter, otherwise
-  POSIX path) and `posix_location` always uses the POSIX path. Optional
+  POSIX path) and `posix_location` always uses the POSIX path.
+  `material_type=None` always serializes (string or `null`). Optional
   `explain` is emitted only when requested (see non-browser clients below).
 - `CourseModuleDTO(name, display, weeks=(), files=0)` and
   `CourseView(modules=())` serialize to
@@ -979,15 +1001,23 @@ DTOs are frozen dataclasses with `to_dict()` methods:
 - `PreviewView(chunk, kind, path, locator, location, text, page_image=False)`
   serializes to `{"chunk", "kind", "path", "locator", "location", "text", "page_image"}`.
 - `SearchRequest(query, mode="hybrid", k=10, per_file=2, path=None, kind=None,
-  since=None, module=None, week=None, spread=False, rerank=False, explain=False)`.
+  since=None, module=None, week=None, spread=False, rerank=False, explain=False,
+  material=None)`; the HTTP layer stores `material` in canonical form.
   `to_query_kwargs()` maps
   wire field `path` to `get_hits(path_prefix=...)` and returns exactly `query`,
   `mode`, `k`, `per_file`, `path_prefix`, `kind`, `since`, `module`, and `week`.
   The caller chooses `use_daemon` and the read-only keyword path, and passes
-  `rerank` and `explain` explicitly from the request fields.
-- `SearchResult(hits: tuple[HitDTO, ...], took_ms: float, spread: tuple[dict[str, object], ...] | None = None)`
-  serializes to `{"hits": [...], "took_ms": number}`, including `"spread": [...]`
-  only when `spread` is not `None`.
+  `rerank` and `explain` explicitly from the request fields. `material` is not
+  a `get_hits` keyword; the backend filters the returned hits by it.
+- `SearchResult(hits: tuple[HitDTO, ...], took_ms: float, spread: tuple[dict[str, object], ...] | None = None, did_you_mean: tuple[str, ...] | None = ())`
+  serializes to `{"hits": [...], "took_ms": number, "did_you_mean": [...]}`,
+  omitting `"did_you_mean"` when it is `None` and including `"spread": [...]`
+  only when `spread` is not `None`. The `POST /api/similar` route always
+  serializes its result with `spread=None` and `did_you_mean=None`, so its body
+  is exactly `{hits, took_ms}` whatever the backend returns.
+- `SimilarRequest(path, k=10, per_file=1, path_prefix=None, kind=None,
+  since=None, module=None, week=None, material=None)`; the HTTP layer stores
+  `material` in canonical form.
 - `RootsView(roots: tuple[str, ...], config_path, revision,
   daemon_restart_required=False, warning=None)` serializes all five fields;
   GET uses the defaults noted above.

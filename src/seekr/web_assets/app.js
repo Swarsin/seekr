@@ -52,6 +52,8 @@
     course: null,
     courseError: null,
     courseSeq: 0,
+    topicsSeq: 0,
+    topicsLoaded: false,
     job: null,
     jobTimer: null,
     lastJob: null,
@@ -111,6 +113,16 @@
     slides: "Slides",
     notebook: "Notebook",
   };
+  var MATERIAL_LABELS = {
+    lecture: "Lecture",
+    notes: "Notes",
+    past_paper: "Past paper",
+    coursework: "Coursework",
+    lab: "Lab",
+  };
+  // Key terms requested per module and week; the strip stays scannable.
+  var TOPICS_PER_WEEK = 6;
+  var DID_YOU_MEAN_MAX = 3;
 
   // ---------------------------------------------------------------- DOM utils
 
@@ -667,6 +679,125 @@
     }
     renderCourseFilters();
     renderResultsState();
+    if (state.topicsLoaded) {
+      // Topics follow the index, so they refresh with the course overview.
+      refreshTopics();
+    }
+  }
+
+  // ---------------------------------------------------------- topics by week
+
+  function topicWeekLabel(week) {
+    return typeof week === "number" && isFinite(week) ? "Week " + week : "No week";
+  }
+
+  async function refreshTopics() {
+    if (quickMode) {
+      return;
+    }
+    var seq = ++state.topicsSeq;
+    var body = byId("topics-body");
+    if (!state.topicsLoaded) {
+      clear(body);
+      append(body, el("p", "field-hint", "Loading topics…"));
+    }
+    try {
+      var result = await api("GET", "/api/topics?top_k=" + TOPICS_PER_WEEK);
+      if (seq !== state.topicsSeq) {
+        return;
+      }
+      var data = result.data;
+      state.topicsLoaded = true;
+      renderTopics(data && Array.isArray(data.topics) ? data.topics : []);
+    } catch (err) {
+      if (seq !== state.topicsSeq) {
+        return;
+      }
+      clear(body);
+      append(body, el("p", "field-hint", "Couldn’t load topics. " + (err && err.message ? err.message : "")));
+    }
+  }
+
+  function renderTopics(topics) {
+    var body = byId("topics-body");
+    clear(body);
+    var groups = [];
+    var byModule = Object.create(null);
+    topics.forEach(function (topic) {
+      if (!topic || typeof topic.module !== "string" || !Array.isArray(topic.terms)) {
+        return;
+      }
+      var terms = topic.terms.filter(function (term) { return typeof term === "string" && term; });
+      if (!terms.length) {
+        return;
+      }
+      if (!byModule[topic.module]) {
+        byModule[topic.module] = { module: topic.module, weeks: [] };
+        groups.push(byModule[topic.module]);
+      }
+      byModule[topic.module].weeks.push({ week: topic.week, terms: terms });
+    });
+    if (!groups.length) {
+      append(body, el("p", "field-hint",
+        "No topics yet. Index folders arranged by module and week to see their key terms here."));
+      return;
+    }
+    groups.forEach(function (group) {
+      var section = el("div", "topics-module");
+      var modLabel = displayModule(group.module) || group.module;
+      append(section, el("p", "topics-module-name", modLabel));
+      group.weeks.forEach(function (entry) {
+        var row = el("div", "topics-week");
+        var weekLabel = topicWeekLabel(entry.week);
+        append(row, el("span", "topics-week-label", weekLabel));
+        var chips = el("div", "topics-chips");
+        entry.terms.forEach(function (term) {
+          var chip = button(term, "button-quiet topic-chip", function () {
+            searchTopic(term, group.module, entry.week);
+          });
+          chip.setAttribute("aria-label", "Search " + term + " in " + modLabel + ", " + weekLabel);
+          append(chips, chip);
+        });
+        append(row, chips);
+        append(section, row);
+      });
+      append(body, section);
+    });
+  }
+
+  // A topic term searches its own module and week.  A module the course
+  // filter does not list yet is added to it so the scope is kept.  The
+  // server's week filter covers weeks 1 to 99, so any other labelled week
+  // (such as week 0) is picked from the widest allowed slice by its module
+  // and week instead of being clamped to a neighbouring week.
+  function searchTopic(term, module, week) {
+    var moduleSelect = byId("module-filter");
+    var hasWeek = typeof week === "number" && isFinite(week);
+    var serverWeek = hasWeek && week >= 1 && week <= 99 && Math.floor(week) === week;
+    byId("query").value = term;
+    ensureOption(moduleSelect, module, displayModule(module) || module);
+    moduleSelect.value = module;
+    renderWeekOptions();
+    ["week-from", "week-to"].forEach(function (id) {
+      var select = byId(id);
+      if (serverWeek) {
+        ensureOption(select, String(week), "Week " + week);
+      }
+      select.value = serverWeek ? String(week) : "";
+    });
+    renderFilterCount();
+    if (hasWeek && !serverWeek) {
+      var limits = session.limits || {};
+      var perFile = Math.max(numberOr(limits.per_file_min, 1), Math.min(numberOr(limits.per_file_max, 10), 2));
+      runSearch({
+        supersede: true,
+        k: numberOr(limits.k_max, 50),
+        perFile: perFile,
+        spreadGroup: { module: module, week: week },
+      });
+      return;
+    }
+    runSearch({ supersede: true });
   }
 
   function courseModules() {
@@ -1674,6 +1805,11 @@
     if (kind) {
       body.kind = kind;
     }
+    // Quick search has no Filters disclosure, so it never sends a material.
+    var material = byId("filter-material").value;
+    if (material && !quickMode) {
+      body.material = material;
+    }
     var since = byId("filter-since").value;
     if (since === "date") {
       var dateInput = byId("filter-since-date");
@@ -1830,6 +1966,30 @@
     clear(byId("spread-strip"));
     show(byId("spread-strip"), false);
     setText(byId("results-meta"), "");
+    renderDidYouMean([]);
+  }
+
+  function renderDidYouMean(suggestions) {
+    var bar = byId("did-you-mean");
+    clear(bar);
+    var words = (Array.isArray(suggestions) ? suggestions : []).filter(function (word) {
+      return typeof word === "string" && word.trim();
+    }).slice(0, DID_YOU_MEAN_MAX);
+    if (words.length) {
+      append(bar, el("span", "did-you-mean-label", "Did you mean: "));
+      words.forEach(function (word, i) {
+        if (i) {
+          append(bar, ", ");
+        }
+        append(bar, button(word, "button-link did-you-mean-option", function () {
+          byId("query").value = word;
+          byId("query").focus();
+          runSearch({ supersede: true });
+        }));
+      });
+      append(bar, "?");
+    }
+    show(bar, words.length > 0);
   }
 
   function showSearchError(node) {
@@ -2119,6 +2279,7 @@
     // Quick search highlights the first row so Enter acts on it at once.
     state.activeHitIndex = quickMode && state.lastHits.length ? 0 : -1;
 
+    renderDidYouMean(data.did_you_mean);
     renderSpreadStrip();
     renderVisibleHits();
   }
@@ -2193,13 +2354,18 @@
       byId("query").setAttribute("aria-expanded", "true");
     }
     updateActiveHitClasses();
-    if (state.lastLowConfidence) {
-      append(holder, notice("quiet", null, ["No exact word matches — showing closest semantic passages."],
+    // Quick search has room for one cue above its rows: spelling suggestions
+    // already explain a typo, so the exact-words cue is not stacked under them.
+    var spellingShown = !byId("did-you-mean").hidden;
+    if (state.lastLowConfidence && !(quickMode && spellingShown)) {
+      var cue = notice("quiet", null, ["No exact word matches — showing closest semantic passages."],
         [button("Try Exact words", "button-secondary low-confidence-retry", function () {
           setMode("keyword");
           state.forcedFromMode = null;
           runSearch();
-        })]));
+        })]);
+      cue.classList.add("low-confidence-notice");
+      append(holder, cue);
     }
 
     var took = formatTook(state.lastTookMs);
@@ -2356,6 +2522,11 @@
     return pill;
   }
 
+  function materialLabel(value) {
+    var type = str(value);
+    return Object.prototype.hasOwnProperty.call(MATERIAL_LABELS, type) ? MATERIAL_LABELS[type] : type;
+  }
+
   function renderHit(hit, index, terms) {
     var path = hit.path;
     var locDesc = describeLocator(str(hit.locator));
@@ -2375,6 +2546,7 @@
 
     var mod = displayModule(hit.module);
     var week = typeof hit.week === "number" && isFinite(hit.week) ? "Week " + hit.week : "";
+    var material = materialLabel(hit.material_type);
     var nameId = "hit-name-" + index;
     var name = el("h3", "hit-name", baseName(path));
     name.id = nameId;
@@ -2401,6 +2573,9 @@
       if (course) {
         append(line, hitPill(course, "hit-pill-course"));
       }
+      if (material) {
+        append(line, hitPill(material, "hit-material"));
+      }
       if (locDesc) {
         append(line, el("span", "hit-loc", locatorLeaf(hit.locator)));
       }
@@ -2414,6 +2589,9 @@
     }
     if (week) {
       append(meta, hitPill(week, "hit-pill-course"));
+    }
+    if (material) {
+      append(meta, hitPill(material, "hit-material"));
     }
     var kind = str(hit.kind);
     if (kind) {
@@ -2840,6 +3018,9 @@
     if (byId("filter-since").value) {
       count += 1;
     }
+    if (byId("filter-material").value) {
+      count += 1;
+    }
     var k = byId("filter-k").value.trim();
     if (k && k !== String(DEFAULT_K)) {
       count += 1;
@@ -2866,6 +3047,7 @@
     byId("filter-kind").value = "";
     byId("filter-since").value = "";
     byId("filter-since-date").value = "";
+    byId("filter-material").value = "";
     byId("filter-k").value = String(DEFAULT_K);
     byId("filter-per-file").value = String(DEFAULT_PER_FILE);
     ["filter-k", "filter-per-file", "filter-since-date"].forEach(function (id) {
@@ -3424,7 +3606,11 @@
         if (byId("pinned-topics").open) { refreshPins(); }
         else { window.clearTimeout(pinsTimer); }
       });
+      byId("topics-panel").addEventListener("toggle", function () {
+        if (byId("topics-panel").open && !state.topicsLoaded) { refreshTopics(); }
+      });
     }
+    show(byId("topics-panel"), !quickMode);
     show(byId("desktop-settings-form"), Boolean(tauri()));
     show(byId("folder-browse"), Boolean(tauri()));
     byId("folder-browse").addEventListener("click", async function () {
@@ -3843,7 +4029,7 @@
         rerunCourseSearch();
       });
     });
-    ["filter-path", "filter-kind", "filter-since", "filter-k", "filter-per-file", "filter-since-date"].forEach(function (id) {
+    ["filter-path", "filter-kind", "filter-since", "filter-material", "filter-k", "filter-per-file", "filter-since-date"].forEach(function (id) {
       byId(id).addEventListener("input", renderFilterCount);
       byId(id).addEventListener("change", renderFilterCount);
     });

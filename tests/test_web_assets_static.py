@@ -63,6 +63,8 @@ REQUIRED_IDS = (
     "wizard", "wizard-step-1", "wizard-step-2", "wizard-step-3",
     "settings", "settings-shortcut", "settings-start-at-login",
     "settings-update-check", "rebuild-index", "copy-diagnostics",
+    # Weekly topic map, spelling suggestions and material filter
+    "topics-panel", "topics-body", "did-you-mean", "filter-material",
 )
 
 
@@ -359,3 +361,74 @@ class SearchRobustnessStaticTests(unittest.TestCase):
             preceding = self.js[max(0, call.start() - 120):call.start()]
             self.assertIn('typeof window.matchMedia === "function"', preceding)
         self.assertIn("window.matchMedia(", self.js)
+
+
+class StudyWiringStaticTests(unittest.TestCase):
+    """Topic map, did-you-mean and material type are wired without unsafe sinks."""
+
+    def setUp(self) -> None:
+        self.html = INDEX_HTML.read_text(encoding="utf-8")
+        parser = _AttrCollector()
+        parser.feed(self.html)
+        parser.close()
+        self.ids = parser.by_id
+        self.css = STYLES_CSS.read_text(encoding="utf-8")
+        self.js = APP_JS.read_text(encoding="utf-8")
+
+    def test_material_select_lives_in_filters_with_canonical_values(self) -> None:
+        self.assertEqual(self.ids["filter-material"]["tag"], "select")
+        filters = re.search(
+            r'<details class="filters" id="filters">(.*?)</details>', self.html, re.DOTALL
+        )
+        assert filters is not None
+        options = re.search(
+            r'<select id="filter-material"[^>]*>(.*?)</select>', filters.group(1), re.DOTALL
+        )
+        self.assertIsNotNone(options, "the material select belongs inside #filters")
+        assert options is not None
+        pairs = re.findall(r'<option value="([^"]*)">([^<]*)</option>', options.group(1))
+        self.assertEqual(
+            pairs,
+            [
+                ("", "All"),
+                ("lecture", "Lecture"),
+                ("notes", "Notes"),
+                ("past_paper", "Past paper"),
+                ("coursework", "Coursework"),
+                ("lab", "Lab"),
+            ],
+        )
+
+    def test_topics_panel_is_a_collapsed_disclosure_hidden_in_quick_mode(self) -> None:
+        panel = self.ids["topics-panel"]
+        self.assertEqual(panel["tag"], "details")
+        self.assertNotIn("open", panel)
+        self.assertIn("Topics by week", self.html)
+        self.assertRegex(self.css, r"\.quick-mode #topics-panel[^{]*\{\s*display:\s*none")
+        self.assertIn("/api/topics", self.js)
+
+    def test_did_you_mean_bar_and_material_badges_use_safe_text(self) -> None:
+        self.assertIn("hidden", self.ids["did-you-mean"])
+        for needle in ("did_you_mean", "material_type", "hit-material", "Did you mean"):
+            self.assertIn(needle, self.js)
+        self.assertIn(".hit-material", self.css)
+        self.assertIn(".topic-chip", self.css)
+        self.assertIn(".did-you-mean", self.css)
+        self.assertNotRegex(self.js, r"\.innerHTML|insertAdjacentHTML|outerHTML")
+
+    def test_quick_spelling_bar_is_one_compact_line(self) -> None:
+        # The real-browser check lives in test_web_wiring (slow); this keeps
+        # the rules that make five rows fit 640x420 with the bar shown.
+        bar = _css_block(self.css, ".quick-mode .did-you-mean")
+        self.assertIn("white-space: nowrap", bar)
+        self.assertIn("overflow: hidden", bar)
+        links = _css_block(self.css, ".quick-mode .did-you-mean .button")
+        self.assertIn("min-height: 0", links)
+        self.assertIn("padding: 0", links)
+
+    def test_quick_exact_words_cue_is_one_compact_line(self) -> None:
+        cue = _css_block(self.css, ".quick-mode .results-state .low-confidence-notice")
+        self.assertIn("white-space: nowrap", cue)
+        self.assertIn("display: flex", cue)
+        self.assertIn("min-height: 0", _css_block(self.css, ".quick-mode .low-confidence-notice .button"))
+        self.assertIn("!(quickMode && spellingShown)", self.js)

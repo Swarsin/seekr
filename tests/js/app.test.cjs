@@ -105,7 +105,7 @@ function document() {
   return doc;
 }
 
-async function boot({roots = {roots:["/synthetic"]}, pins = [], quick = false, native = false, rejectSettings = false, search = null, narrow = false, openFails = false} = {}) {
+async function boot({roots = {roots:["/synthetic"]}, pins = [], quick = false, native = false, rejectSettings = false, search = null, narrow = false, openFails = false, topics = []} = {}) {
   const doc = document(), calls = [], invokes = [], timers = new Map(), listeners = {};
   let nextTimer = 0;
   const status = {
@@ -160,6 +160,7 @@ async function boot({roots = {roots:["/synthetic"]}, pins = [], quick = false, n
       }
     }
     else if (url === "/api/course") data = {modules:[{name:"logic", display:"logic", weeks:[1], files:3}]};
+    else if (url === "/api/topics" || url.startsWith("/api/topics?")) data = {topics};
     else if (url === "/api/search") data = search ? await search(JSON.parse(init.body)) : {hits:[hit], took_ms:2, spread:[]};
     else if (url.startsWith("/api/preview?")) data = {chunk:7, ...hit, text:"alpha full passage", page_image:false};
     else if (url === "/api/config") {
@@ -773,3 +774,207 @@ for (const action of ["editing the query", "submitting a search"]) {
     assert.ok(feedback.hidden);
   });
 }
+
+const TOPICS = [
+  {module:"logic", week:1, doc_count:2, terms:["entailment", "validity"]},
+  {module:"logic", week:null, doc_count:1, terms:["<b>proof</b>"]},
+  {module:"math", week:2, doc_count:1, terms:["entropy"]},
+];
+
+function topicsCalls(app) {
+  return app.calls.filter(call => call.url === "/api/topics" || call.url.startsWith("/api/topics?"));
+}
+
+test("topics by week load on first open and group term chips by module and week", async () => {
+  const app = await boot({topics:TOPICS});
+  const panel = app.doc.getElementById("topics-panel");
+  assert.equal(panel.hidden, false);
+  assert.equal(topicsCalls(app).length, 0, "topics load lazily");
+  panel.open = true;
+  await panel.fire("toggle");
+  await app.settle();
+  assert.equal(topicsCalls(app).length, 1);
+  const body = app.doc.getElementById("topics-body");
+  const modules = body.querySelectorAll(".topics-module-name").map(node => node.textContent);
+  assert.deepEqual(modules, ["logic", "math"]);
+  const weeks = body.querySelectorAll(".topics-week-label").map(node => node.textContent);
+  assert.deepEqual(weeks, ["Week 1", "No week", "Week 2"]);
+  const chips = body.querySelectorAll(".topic-chip").map(node => node.textContent);
+  assert.deepEqual(chips, ["entailment", "validity", "<b>proof</b>", "entropy"]);
+  assert.equal(body.querySelector(".topic-chip").getAttribute("aria-label"),
+    "Search entailment in logic, Week 1");
+  panel.open = false;
+  await panel.fire("toggle");
+  panel.open = true;
+  await panel.fire("toggle");
+  await app.settle();
+  assert.equal(topicsCalls(app).length, 1, "reopening reuses the loaded topics");
+});
+
+test("clicking a topic chip searches that term scoped to its module and week", async () => {
+  const app = await boot({topics:TOPICS});
+  const panel = app.doc.getElementById("topics-panel");
+  panel.open = true;
+  await panel.fire("toggle");
+  await app.settle();
+  const chip = text => buttonsIn(app.doc.getElementById("topics-body")).find(node => node.textContent === text);
+  await chip("validity").fire("click");
+  await app.settle();
+  assert.equal(app.doc.getElementById("query").value, "validity");
+  let body = searchBodies(app).at(-1);
+  assert.deepEqual([body.query, body.module, body.week], ["validity", "logic", "1"]);
+  assert.equal(app.doc.getElementById("module-filter").value, "logic");
+
+  await chip("<b>proof</b>").fire("click");
+  await app.settle();
+  body = searchBodies(app).at(-1);
+  assert.deepEqual([body.query, body.module, body.week], ["<b>proof</b>", "logic", undefined]);
+  assert.equal(app.doc.getElementById("week-from").value, "");
+  assert.equal(app.doc.getElementById("week-to").value, "");
+
+  await chip("entropy").fire("click");
+  await app.settle();
+  body = searchBodies(app).at(-1);
+  assert.deepEqual([body.query, body.module, body.week], ["entropy", "math", "2"],
+    "a module the course filter does not list yet keeps its scope");
+  const moduleSelect = app.doc.getElementById("module-filter");
+  assert.equal(moduleSelect.value, "math");
+  assert.ok(moduleSelect.querySelectorAll("option").some(opt => opt.value === "math"),
+    "the topic module is added to the module filter");
+});
+
+test("a week 0 topic chip shows week 0 passages instead of clamping to week 1", async () => {
+  const app = await boot({
+    topics:[{module:"logic", week:0, doc_count:1, terms:["syllabus"]}],
+    search:() => ({hits:[
+      hitNamed("intro.md", {chunk_id:1, week:0}),
+      hitNamed("later.md", {chunk_id:2, week:1}),
+      hitNamed("other.md", {chunk_id:3, week:0, module:"math"}),
+    ], took_ms:1, spread:[]}),
+  });
+  const panel = app.doc.getElementById("topics-panel");
+  panel.open = true;
+  await panel.fire("toggle");
+  await app.settle();
+  const chip = buttonsIn(app.doc.getElementById("topics-body")).find(node => node.textContent === "syllabus");
+  assert.equal(chip.getAttribute("aria-label"), "Search syllabus in logic, Week 0");
+  await chip.fire("click");
+  await app.settle();
+  const body = searchBodies(app).at(-1);
+  assert.equal(body.query, "syllabus");
+  assert.equal(body.module, "logic");
+  assert.equal(body.week, undefined, "the server week filter starts at 1, so week 0 is never sent as 1");
+  assert.equal(body.k, 50, "week 0 passages are picked from the widest allowed slice");
+  assert.equal(app.doc.getElementById("week-from").value, "");
+  assert.equal(app.doc.getElementById("week-to").value, "");
+  assert.deepEqual(shownNames(app), ["intro.md"]);
+  assert.match(app.doc.getElementById("results-meta").textContent, /in logic · Week 0/);
+});
+
+test("topics by week explains an empty map and never loads in quick search", async () => {
+  const app = await boot();
+  const panel = app.doc.getElementById("topics-panel");
+  panel.open = true;
+  await panel.fire("toggle");
+  await app.settle();
+  assert.match(app.doc.getElementById("topics-body").textContent, /No topics yet/);
+
+  const quick = await boot({quick:true, topics:TOPICS});
+  const quickPanel = quick.doc.getElementById("topics-panel");
+  assert.equal(quickPanel.hidden, true);
+  quickPanel.open = true;
+  await quickPanel.fire("toggle");
+  await quick.settle();
+  assert.equal(topicsCalls(quick).length, 0);
+});
+
+test("did-you-mean suggestions rerun the search with the chosen spelling", async () => {
+  const app = await boot({search:body => body.query === "backpropogation"
+    ? {hits:[], took_ms:1, did_you_mean:["backpropagation", "<i>backprop</i>"]}
+    : {hits:[app.hit], took_ms:1, did_you_mean:[]}});
+  const bar = app.doc.getElementById("did-you-mean");
+  assert.equal(bar.hidden, true);
+  await searchFor(app, "backpropogation");
+  assert.equal(bar.hidden, false);
+  assert.match(bar.textContent, /^Did you mean/);
+  const options = buttonsIn(bar);
+  assert.deepEqual(options.map(node => node.textContent), ["backpropagation", "<i>backprop</i>"]);
+  await options[0].fire("click");
+  await app.settle();
+  assert.equal(app.doc.getElementById("query").value, "backpropagation");
+  assert.equal(searchBodies(app).at(-1).query, "backpropagation");
+  assert.equal(bar.hidden, true);
+  assert.equal(buttonsIn(bar).length, 0);
+});
+
+test("did-you-mean is ignored when missing or malformed and shows in quick search", async () => {
+  const app = await boot({search:() => ({hits:[app.hit], took_ms:1, did_you_mean:"oops"})});
+  await searchFor(app, "alpha");
+  assert.equal(app.doc.getElementById("did-you-mean").hidden, true);
+
+  const quick = await boot({quick:true, search:() => ({hits:[], took_ms:1, did_you_mean:["zebra", 3]})});
+  await quickType(quick, "zebar");
+  const bar = quick.doc.getElementById("did-you-mean");
+  assert.equal(bar.hidden, false);
+  assert.deepEqual(buttonsIn(bar).map(node => node.textContent), ["zebra"]);
+});
+
+test("the material filter is counted, sent, cleared and skipped in quick search", async () => {
+  const app = await boot();
+  const material = app.doc.getElementById("filter-material");
+  const count = app.doc.getElementById("filters-count");
+  material.value = "past_paper";
+  await material.fire("change");
+  assert.equal(count.textContent, "(1 active)");
+  await searchFor(app, "alpha");
+  assert.equal(searchBodies(app).at(-1).material, "past_paper");
+  await app.doc.getElementById("filters-clear").fire("click");
+  await app.settle();
+  assert.equal(material.value, "");
+  assert.equal(count.textContent, "");
+  assert.equal("material" in searchBodies(app).at(-1), false);
+
+  const quick = await boot({quick:true});
+  quick.doc.getElementById("filter-material").value = "lab";
+  await quickType(quick, "alpha");
+  assert.equal("material" in searchBodies(quick).at(-1), false);
+});
+
+test("result cards show a material badge only when the hit has a type", async () => {
+  const app = await boot({search:() => ({hits:[
+    hitNamed("exam.md", {chunk_id:1, material_type:"past_paper"}),
+    hitNamed("plain.md", {chunk_id:2, material_type:null}),
+    hitNamed("odd.md", {chunk_id:3, material_type:"textbook"}),
+  ]})});
+  await searchFor(app, "alpha");
+  const cards = app.doc.getElementById("hit-list").querySelectorAll(".hit");
+  const badges = cards.map(card => card.querySelectorAll(".hit-material").map(node => node.textContent));
+  assert.deepEqual(badges, [["Past paper"], [], ["textbook"]]);
+
+  const quick = await boot({quick:true, search:() => ({hits:[hitNamed("lab1.md", {material_type:"lab"})]})});
+  await quickType(quick, "alpha");
+  assert.equal(quick.doc.getElementById("hit-list").querySelector(".hit-material").textContent, "Lab");
+});
+
+test("quick search never stacks the spelling bar and the exact-words cue", async () => {
+  const reply = () => ({hits:[hitNamed("plain.md", {highlights:[]})], took_ms:1,
+    did_you_mean:["parsing", "parking"]});
+  const quick = await boot({quick:true, search:reply});
+  await quickType(quick, "parxing");
+  assert.equal(quick.doc.getElementById("did-you-mean").hidden, false);
+  const holder = quick.doc.getElementById("results-state");
+  assert.ok(!holder.querySelector(".low-confidence-retry"), "the exact-words retry is not stacked");
+  assert.equal(holder.querySelectorAll(".notice").length, 0);
+
+  const lone = await boot({quick:true, search:() => ({...reply(), did_you_mean:[]})});
+  await quickType(lone, "parxing");
+  const cue = lone.doc.getElementById("results-state").querySelector(".low-confidence-notice");
+  assert.ok(cue, "without suggestions the exact-words cue still shows");
+  assert.ok(cue.querySelector(".low-confidence-retry"));
+
+  const main = await boot({search:reply});
+  await searchFor(main, "parxing");
+  assert.equal(main.doc.getElementById("did-you-mean").hidden, false);
+  assert.ok(main.doc.getElementById("results-state").querySelector(".low-confidence-retry"),
+    "the main page has room for both");
+});

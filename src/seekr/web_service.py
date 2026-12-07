@@ -36,7 +36,7 @@ from .config import (
     default_config_path,
     load_config,
 )
-from .course import display_module
+from .course import MATERIAL_TYPES, display_module, infer_material_type
 from .locations import format_location
 from .web_config import add_root as config_add_root
 from .web_config import inspect_config, read_pins, read_roots, update_pin
@@ -151,6 +151,58 @@ def _socket_is_live(path: Path) -> bool:
         return True
     finally:
         probe.close()
+
+
+#: A ``material`` search retrieves this pool, bounded by the max, and keeps
+#: the first ``k`` hits of that type, so filtering never starves ``k``.
+_MATERIAL_CANDIDATES_PER_K = 4
+_MATERIAL_CANDIDATES_MIN = 40
+_MATERIAL_CANDIDATES_MAX = 200
+
+
+def _material_roots(roots: Sequence[Path]) -> tuple[Path, ...]:
+    """Return configured roots plus their resolved forms, deepest first."""
+    found: list[Path] = []
+    for root in roots:
+        expanded = root.expanduser()
+        candidates = [expanded]
+        with suppress(OSError, RuntimeError):
+            candidates.append(expanded.resolve())
+        for candidate in candidates:
+            if candidate not in found:
+                found.append(candidate)
+    return tuple(sorted(found, key=lambda path: len(path.parts), reverse=True))
+
+
+def _material_type(path: str, roots: Sequence[Path]) -> str | None:
+    """Infer the material type of ``path`` relative to its innermost root."""
+    candidate = Path(path)
+    for root in roots:
+        if candidate.is_relative_to(root):
+            return infer_material_type(candidate, root=root)
+    return infer_material_type(candidate)
+
+
+class _SuggestionRecorder:
+    """Searcher stand-in that keeps the spelling suggestions of its query.
+
+    ``get_hits`` routes through ``search_with_metadata`` when the wrapped
+    searcher has it, so the hits are unchanged and ``did_you_mean`` is kept.
+    """
+
+    def __init__(self, searcher: object) -> None:
+        self._searcher = searcher
+        self.did_you_mean: tuple[str, ...] = ()
+
+    def get_hits(self, query: str, **kwargs: Any) -> list[object]:
+        search = getattr(self._searcher, "search_with_metadata", None)
+        if search is None:
+            return list(self._searcher.get_hits(query, **kwargs))  # type: ignore[attr-defined]
+        outcome = search(query, **kwargs)
+        suggestions = getattr(outcome, "did_you_mean", ())
+        if isinstance(suggestions, (tuple, list)):
+            self.did_you_mean = tuple(str(item) for item in suggestions)
+        return list(outcome.hits)
 
 
 _SQLITE_INT_MIN = -(2**63)
@@ -1648,6 +1700,7 @@ class WebService:
         is_wsl: bool = False,
         mounts: Sequence[platform_info.Mount] = (),
         explain: bool = False,
+        material_type: str | None = None,
     ) -> HitDTO:
         raw_module = getattr(hit, "module", None)
         raw_week = getattr(hit, "week", None)
@@ -1669,6 +1722,7 @@ class WebService:
             location=format_location(path, locator, windows_path=win),
             posix_location=format_location(path, locator, windows_path=None),
             explain=_explain_payload(getattr(hit, "explain", None)) if explain else None,
+            material_type=material_type,
         )
 
     def _search_result(
@@ -1676,10 +1730,26 @@ class WebService:
         hits: list[object],
         started: float,
         *,
+        roots: Sequence[Path] = (),
         spread_hits: list[object] | None = None,
         spread_mode: str = "hybrid",
         explain: bool = False,
+        material: str | None = None,
+        limit: int | None = None,
+        did_you_mean: Sequence[str] | None = (),
     ) -> SearchResult:
+        material_roots = _material_roots(roots)
+        typed = [(hit, _material_type(str(hit.path), material_roots)) for hit in hits]  # type: ignore[attr-defined]
+        if material is not None:
+            typed = [pair for pair in typed if pair[1] == material]
+            if spread_hits is not None:
+                spread_hits = [
+                    hit
+                    for hit in spread_hits
+                    if _material_type(str(hit.path), material_roots) == material  # type: ignore[attr-defined]
+                ]
+        if limit is not None:
+            typed = typed[:limit]
         took_ms = max(0.0, (time.monotonic() - started) * 1000.0)
         spread_payload: tuple[dict[str, object], ...] | None = None
         if spread_hits is not None:
@@ -1692,12 +1762,28 @@ class WebService:
         mounts = platform_info.read_mounts() if is_wsl else ()
         return SearchResult(
             hits=tuple(
-                self._hit_dto(hit, is_wsl=is_wsl, mounts=mounts, explain=explain)
-                for hit in hits
+                self._hit_dto(
+                    hit, is_wsl=is_wsl, mounts=mounts, explain=explain, material_type=kind
+                )
+                for hit, kind in typed
             ),
             took_ms=took_ms,
             spread=spread_payload,
+            did_you_mean=None if did_you_mean is None else tuple(did_you_mean),
         )
+
+    @staticmethod
+    def _material_pool(k: int) -> int:
+        """Return the bounded candidate pool a ``material`` filter retrieves."""
+        pool = max(_MATERIAL_CANDIDATES_MIN, _MATERIAL_CANDIDATES_PER_K * k)
+        return min(pool, _MATERIAL_CANDIDATES_MAX)
+
+    @classmethod
+    def _material_fetch_request(cls, request: SearchRequest) -> SearchRequest:
+        """Widen ``k`` to the bounded candidate pool for a ``material`` search."""
+        if request.material is None:
+            return request
+        return replace(request, k=cls._material_pool(request.k))
 
     @staticmethod
     def _spread_request(request: SearchRequest) -> SearchRequest:
@@ -1764,7 +1850,8 @@ class WebService:
 
     def _call_local_search(
         self, cfg: Config, request: SearchRequest, embedder: Embedder
-    ) -> list[object]:
+    ) -> tuple[list[object], tuple[str, ...]]:
+        """Return local hits and the spelling suggestions for ``request``."""
         kwargs: dict[str, Any] = {
             "k": request.k,
             "mode": request.mode,
@@ -1774,18 +1861,29 @@ class WebService:
             "path_prefix": request.path,
             "kind": request.kind,
             "since": request.since,
-            "cfg": cfg,
-            "embedder": embedder,
             "use_daemon": False,
             **self._optional_filter_kwargs(request),
         }
-        if request.rerank and self._local_search is None:
-            kwargs["reranker"] = self._reranker_for(cfg)
         if self._local_search is not None:
-            return self._local_search(request.query, **kwargs)
-        from .cli_search import get_hits
+            return self._local_search(request.query, cfg=cfg, embedder=embedder, **kwargs), ()
+        from .cli_search import _build_searcher, get_hits
+        from .lifecycle import lifecycle_lock
 
-        return list(get_hits(request.query, **kwargs))
+        reranker = self._reranker_for(cfg) if request.rerank else None
+        # Mirrors get_hits' local branch, with a searcher that keeps the
+        # spelling suggestions; the lock spans the whole Store lifetime.
+        with lifecycle_lock(cfg.db_path, shared=True):
+            searcher = _build_searcher(
+                cfg, request.mode, request.rerank, embedder=embedder, reranker=reranker
+            )
+            if searcher is None:
+                return [], ()
+            recorder = _SuggestionRecorder(searcher)
+            try:
+                hits = list(get_hits(request.query, searcher=recorder, **kwargs))  # type: ignore[arg-type]
+            finally:
+                searcher.store.close()
+        return hits, recorder.did_you_mean
 
     def _map_search_error(self, exc: BaseException) -> ApiError:
         from .cli_search import SearchError
@@ -1822,19 +1920,22 @@ class WebService:
 
     def _keyword_search(
         self, cfg: Config, request: SearchRequest, snapshot: _IndexSnapshot
-    ) -> tuple[list[object], list[object] | None]:
+    ) -> tuple[list[object], list[object] | None, tuple[str, ...]]:
         from .cli_search import get_hits
         from .search import Searcher
 
         searcher_factory = self._searcher_factory or Searcher
 
-        def run_with_store(store: object) -> tuple[list[object], list[object] | None]:
+        def run_with_store(
+            store: object,
+        ) -> tuple[list[object], list[object] | None, tuple[str, ...]]:
             keyword_embedder = self._cached_embedder(cfg.embed_model) or _KeywordEmbedder(
                 cfg.embed_model
             )
             searcher = searcher_factory(store, keyword_embedder)
+            recorder = _SuggestionRecorder(searcher)
 
-            def run_query(req: SearchRequest) -> list[object]:
+            def run_query(req: SearchRequest, searcher: object = searcher) -> list[object]:
                 return list(
                     get_hits(
                         req.query,
@@ -1853,11 +1954,11 @@ class WebService:
                     )
                 )
 
-            hits = run_query(request)
+            hits = run_query(request, recorder)
             spread_hits: list[object] | None = None
             if request.spread:
                 spread_hits = run_query(self._spread_request(request)) if hits else []
-            return hits, spread_hits
+            return hits, spread_hits, recorder.did_you_mean
 
         return self._with_read_only_store(cfg, snapshot, run_with_store)
 
@@ -1889,17 +1990,17 @@ class WebService:
 
     def _hybrid_local_search(
         self, cfg: Config, request: SearchRequest
-    ) -> tuple[list[object], list[object] | None]:
+    ) -> tuple[list[object], list[object] | None, tuple[str, ...]]:
         embedder = self._search_embedder(cfg)
-        hits = self._call_local_search(cfg, request, embedder)
+        hits, did_you_mean = self._call_local_search(cfg, request, embedder)
         spread_hits: list[object] | None = None
         if request.spread:
             spread_hits = (
-                self._call_local_search(cfg, self._spread_request(request), embedder)
+                self._call_local_search(cfg, self._spread_request(request), embedder)[0]
                 if hits
                 else []
             )
-        return hits, spread_hits
+        return hits, spread_hits, did_you_mean
 
     @staticmethod
     def _validate_search_filters(request: SearchRequest) -> None:
@@ -1958,6 +2059,22 @@ class WebService:
                 {"week": message},
             ) from exc
 
+    @staticmethod
+    def _canonical_material(request: SearchRequest | SimilarRequest) -> str | None:
+        """Validate ``material`` and return its canonical label (or ``None``)."""
+        from .filters import normalize_material_type
+
+        try:
+            return normalize_material_type(request.material)
+        except (ValueError, TypeError) as exc:
+            message = f"material must be one of {', '.join(MATERIAL_TYPES)} or null"
+            raise ApiError(
+                400,
+                "invalid_request",
+                f"invalid material filter: {message}",
+                {"material": message},
+            ) from exc
+
     def search(self, request: SearchRequest) -> SearchResult:
         self._reject_if_shutting_down()
         started = time.monotonic()
@@ -1985,6 +2102,7 @@ class WebService:
                 "rerank is not available for keyword mode",
                 {"rerank": "rerank is not available for keyword mode"},
             )
+        material = self._canonical_material(request)
         cfg = self._load_config()
 
         empty_spread: list[object] | None = [] if request.spread else None
@@ -1994,6 +2112,14 @@ class WebService:
             )
 
         self._validate_search_filters(request)
+        shown_k = request.k
+        request = self._material_fetch_request(replace(request, material=material))
+        result_options: dict[str, Any] = {
+            "roots": cfg.roots,
+            "spread_mode": request.mode,
+            "material": material,
+            "limit": shown_k,
+        }
 
         present, _socket_path = self._daemon_status()
         if present:
@@ -2026,8 +2152,8 @@ class WebService:
                     list(daemon_hits),
                     started,
                     spread_hits=daemon_spread,
-                    spread_mode=request.mode,
                     explain=request.explain,
+                    **result_options,
                 )
 
         snapshot = self._preflight_search(cfg)
@@ -2038,15 +2164,16 @@ class WebService:
 
         if request.mode == "keyword":
             try:
-                hits, spread_hits = self._keyword_search(cfg, request, snapshot)
+                hits, spread_hits, did_you_mean = self._keyword_search(cfg, request, snapshot)
             except Exception as exc:
                 raise self._map_search_error(exc) from exc
             return self._search_result(
                 hits,
                 started,
                 spread_hits=spread_hits,
-                spread_mode=request.mode,
                 explain=request.explain,
+                did_you_mean=did_you_mean,
+                **result_options,
             )
 
         if self._model_state_for(cfg.embed_model) == "unavailable":
@@ -2056,15 +2183,16 @@ class WebService:
                 f"embedding model {cfg.embed_model!r} is unavailable; run an explicit model check",
             )
         try:
-            hits, spread_hits = self._hybrid_local_search(cfg, request)
+            hits, spread_hits, did_you_mean = self._hybrid_local_search(cfg, request)
         except Exception as exc:
             raise self._map_search_error(exc) from exc
         return self._search_result(
             hits,
             started,
             spread_hits=spread_hits,
-            spread_mode=request.mode,
             explain=request.explain,
+            did_you_mean=did_you_mean,
+            **result_options,
         )
 
     def similar(self, request: SimilarRequest) -> SearchResult:
@@ -2084,6 +2212,8 @@ class WebService:
                 message = f"{name} must be an integer from {low} to {high}"
                 raise ApiError(400, "invalid_request", message, {name: message})
         self._validate_search_filters(request)  # type: ignore[arg-type]
+        material = self._canonical_material(request)
+        fetch_k = request.k if material is None else self._material_pool(request.k)
         cfg = self._load_config()
 
         from .cli_search import get_similar_hits
@@ -2093,7 +2223,7 @@ class WebService:
             hits = list(
                 get_similar_hits(
                     request.path,
-                    k=request.k,
+                    k=fetch_k,
                     per_file=request.per_file,
                     path_prefix=request.path_prefix,
                     kind=request.kind,
@@ -2106,7 +2236,14 @@ class WebService:
             )
         except Exception as exc:
             raise self._map_search_error(exc) from exc
-        return self._search_result(hits, started)
+        return self._search_result(
+            hits,
+            started,
+            roots=cfg.roots,
+            material=material,
+            limit=request.k,
+            did_you_mean=None,
+        )
 
     # -- jobs: model check -------------------------------------------------
 

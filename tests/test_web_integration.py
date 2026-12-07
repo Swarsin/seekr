@@ -35,6 +35,7 @@ from typing import Any
 from _platform import LEGACY_DAEMON
 from seekr.cli_search import get_hits
 from seekr.config import load_config
+from seekr.course import infer_material_type
 from seekr.embed import FakeEmbedder
 from seekr.indexer import Indexer, SyncReport
 from seekr.lifecycle import LifecycleLock
@@ -527,7 +528,7 @@ def test_novice_flow_over_http_with_real_service(tmp_path: Path) -> None:
             )
             assert response.status == 200, response.text
             payload = response.json()
-            assert set(payload) == {"hits", "took_ms"}
+            assert set(payload) == {"hits", "took_ms", "did_you_mean"}
             assert isinstance(payload["took_ms"], (int, float))
             assert payload["took_ms"] >= 0
             hits = payload["hits"]
@@ -547,6 +548,7 @@ def test_novice_flow_over_http_with_real_service(tmp_path: Path) -> None:
                     "highlights",
                     "location",
                     "posix_location",
+                    "material_type",
                 }
                 assert Path(hit["path"]).resolve() in (
                     docs / "notes.md",
@@ -583,6 +585,7 @@ def test_novice_flow_over_http_with_real_service(tmp_path: Path) -> None:
                 highlights=hit.highlights,
                 location=format_location(hit.path, hit.locator, windows_path=None),
                 posix_location=format_location(hit.path, hit.locator, windows_path=None),
+                material_type=infer_material_type(Path(hit.path)),
             ).to_dict()
             for hit in expected
         ]
@@ -1328,6 +1331,7 @@ def test_keyword_and_lane_conflicts_during_real_paused_index_over_http(
                 highlights=hit.highlights,
                 location=format_location(hit.path, hit.locator, windows_path=None),
                 posix_location=format_location(hit.path, hit.locator, windows_path=None),
+                material_type=infer_material_type(Path(hit.path)),
             ).to_dict()
             for hit in expected
         ]

@@ -161,6 +161,7 @@ class HitDTO:
     location: str = ""
     posix_location: str = ""
     explain: dict[str, object] | None = None
+    material_type: str | None = None
 
     def to_dict(self) -> dict[str, object]:
         payload: dict[str, object] = {
@@ -176,6 +177,7 @@ class HitDTO:
             "highlights": [[int(a), int(b)] for a, b in self.highlights],
             "location": self.location,
             "posix_location": self.posix_location,
+            "material_type": self.material_type,
         }
         if self.explain is not None:
             payload["explain"] = dict(self.explain)
@@ -198,13 +200,15 @@ class SearchRequest:
     spread: bool = False
     rerank: bool = False
     explain: bool = False
+    material: str | None = None
 
     def to_query_kwargs(self) -> dict[str, object]:
         """Map the wire field ``path`` to ``get_hits``'s ``path_prefix``.
 
         The caller chooses ``use_daemon`` and the read-only keyword path, and
         passes ``rerank`` and ``explain`` explicitly from the request fields;
-        this helper never adds them.
+        this helper never adds them.  ``material`` is applied to the returned
+        hits by the caller, so it is not a ``get_hits`` keyword either.
         """
         return {
             "query": self.query,
@@ -231,21 +235,31 @@ class SimilarRequest:
     since: str | None = None
     module: str | None = None
     week: str | None = None
+    material: str | None = None
 
 
 @dataclass(frozen=True)
 class SearchResult:
-    """A completed local or daemon-backed search."""
+    """A completed local or daemon-backed search.
+
+    ``did_you_mean`` lists alternative spellings of the query, best first; it
+    is empty unless a local search found no keyword match for the typed words.
+    ``None`` omits it from the wire, as for ``POST /api/similar``, which has no
+    typed words.
+    """
 
     hits: tuple[HitDTO, ...]
     took_ms: float
     spread: tuple[dict[str, object], ...] | None = None
+    did_you_mean: tuple[str, ...] | None = ()
 
     def to_dict(self) -> dict[str, object]:
         payload: dict[str, object] = {
             "hits": [hit.to_dict() for hit in self.hits],
             "took_ms": self.took_ms,
         }
+        if self.did_you_mean is not None:
+            payload["did_you_mean"] = list(self.did_you_mean)
         if self.spread is not None:
             payload["spread"] = [dict(item) for item in self.spread]
         return payload
