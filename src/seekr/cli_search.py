@@ -15,14 +15,15 @@ import logging
 import sqlite3
 import sys
 from collections.abc import Sequence
+from contextvars import ContextVar
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, NoReturn
 
 from .client import DaemonError, DaemonMismatchError, try_daemon_search
 from .config import Config, default_config_path, load_config
-from .course import display_module
+from .course import display_module, infer_material_type
 from .embed import build_embedder
-from .filters import normalise_kind, parse_since, parse_week
+from .filters import normalise_kind, normalize_material_type, parse_since, parse_week
 from .lifecycle import LifecycleError, lifecycle_lock
 from .logging_config import log_event
 from .models import Hit, HitExplain
@@ -45,6 +46,70 @@ from .store import (
 from .web_contract import LIMITS
 
 _LOGGER = logging.getLogger(__name__)
+
+# Material types live in file and folder names, not in the index schema, so a
+# material-filtered query over-fetches by this factor and filters afterwards;
+# a filtered top-k then still fills up to k matching hits.
+_MATERIAL_POOL_FACTOR = 4
+_MATERIAL_POOL_MIN = 16
+
+# Typo suggestions of the most recent in-process search.  ``get_hits`` returns
+# only hits (its signature is shared and pinned), so the local search stores
+# its ``did_you_mean`` here and the ``search`` command reads it back.  A
+# context variable keeps concurrent callers from swapping suggestions.
+_DID_YOU_MEAN: ContextVar[tuple[str, ...]] = ContextVar(
+    "seekr_did_you_mean", default=()
+)
+
+
+def _reset_did_you_mean() -> None:
+    """Drop stored typo suggestions so a later search cannot leak them."""
+    _DID_YOU_MEAN.set(())
+
+
+def _take_did_you_mean() -> tuple[str, ...]:
+    """Return and clear the typo suggestions of the most recent local search."""
+    suggestions = tuple(_DID_YOU_MEAN.get())
+    _DID_YOU_MEAN.set(())
+    return suggestions
+
+
+def _material_fetch_k(k: int, material: str | None) -> int:
+    """Return the retrieval size that still fills top-``k`` after material filtering."""
+    if material is None:
+        return k
+    return max(k * _MATERIAL_POOL_FACTOR, _MATERIAL_POOL_MIN)
+
+
+def _material_display(material: str) -> str:
+    """Format a canonical material label for human output."""
+    return material.replace("_", " ")
+
+
+def _filter_hits_by_material(
+    hits: list[Hit], material: str | None, k: int, roots: Sequence[Path]
+) -> list[Hit]:
+    """Keep hits inferred to be of material ``material``, capped at ``k``.
+
+    Inference is scoped to the configured root containing each path (folders
+    such as ``past papers/`` carry the signal), falling back to the file name
+    alone for paths outside every root.
+    """
+    if material is None:
+        return hits
+    resolved: list[Path] = []
+    for root in roots:
+        try:
+            resolved.append(root.resolve())
+        except OSError:
+            resolved.append(root)
+    kept: list[Hit] = []
+    for hit in hits:
+        path = Path(hit.path)
+        matched = next((root for root in resolved if path.is_relative_to(root)), None)
+        if infer_material_type(path, matched) == material:
+            kept.append(hit)
+    return kept[:k]
 
 if TYPE_CHECKING:
     import typer
@@ -466,6 +531,7 @@ def get_hits(
     since: str | None = None,
     module: str | None = None,
     week: str | None = None,
+    material: str | None = None,
     cfg: Config | None = None,
     searcher: Searcher | None = None,
     embedder: Embedder | None = None,
@@ -484,10 +550,18 @@ def get_hits(
     ``rerank=True`` search.  ``searcher`` wins over ``embedder``; ordinary CLI calls leave
     all of them unset.  ``use_daemon=False`` forces the local configured index
     even when a service or daemon is listening.
+
+    ``material`` filters hits by their inferred material type (lecture, notes,
+    past_paper, coursework or lab); because it is applied after retrieval the
+    underlying query over-fetches so the top-k still fills with matching hits.
+    A local in-process search also records its typo suggestions where
+    :func:`_take_did_you_mean` can pick them up.
     """
     kind_val, since_mtime_ns, module_val, week_range = _validate_query(
         query, k, mode, per_file, kind, since, module, week
     )
+    material_val = normalize_material_type(material)
+    fetch_k = _material_fetch_k(k, material_val)
     if not query.strip():
         # An empty or whitespace-only query can never match.  Short-circuit
         # before the daemon, config load or any embedder/store construction so
@@ -506,15 +580,19 @@ def get_hits(
     if week_range is not None:
         searcher_kwargs["week_range"] = week_range
     if searcher is not None:
-        return searcher.get_hits(
+        hits = searcher.get_hits(
             query,
-            k=k,
+            k=fetch_k,
             mode=mode,
             per_file=per_file,
             rerank=rerank,
             path_prefix=path_prefix,
             **searcher_kwargs,
         )
+        if material_val is None:
+            return hits
+        roots = (cfg if cfg is not None else load_config()).roots
+        return _filter_hits_by_material(hits, material_val, k, roots)
 
     selected_cfg = cfg if cfg is not None else load_config()
     if (
@@ -526,7 +604,7 @@ def get_hits(
     ):
         wire = _wire_search_request(
             query,
-            k,
+            fetch_k,
             mode,
             per_file,
             rerank,
@@ -540,13 +618,15 @@ def get_hits(
         if wire is not None:
             service_hits = _service_hits("search", wire, selected_cfg)
             if service_hits is not None:
-                return service_hits
+                return _filter_hits_by_material(
+                    service_hits, material_val, k, selected_cfg.roots
+                )
 
     if use_daemon:
         daemon_hits = _daemon_search(
             selected_cfg,
             query,
-            k,
+            fetch_k,
             mode,
             per_file,
             rerank,
@@ -559,7 +639,9 @@ def get_hits(
         )
         if daemon_hits is not None:
             _log_daemon_deprecation()
-            return daemon_hits
+            return _filter_hits_by_material(
+                daemon_hits, material_val, k, selected_cfg.roots
+            )
 
     # The lock covers the whole Store lifetime, so a concurrent reindex cannot
     # swap the database out from under an in-process search.
@@ -580,14 +662,33 @@ def get_hits(
         if selected is None:
             return []
         try:
-            return selected.get_hits(
-                query,
-                k=k,
-                mode=mode,
-                per_file=per_file,
-                rerank=rerank,
-                path_prefix=path_prefix,
-                **searcher_kwargs,
+            if isinstance(selected, Searcher):
+                # A real Searcher reports typo suggestions through
+                # search_with_metadata; any other object only promises the
+                # get_hits interface.
+                outcome = selected.search_with_metadata(
+                    query,
+                    k=fetch_k,
+                    mode=mode,
+                    per_file=per_file,
+                    rerank=rerank,
+                    path_prefix=path_prefix,
+                    **searcher_kwargs,
+                )
+                _DID_YOU_MEAN.set(tuple(outcome.did_you_mean))
+                hits = outcome.hits
+            else:
+                hits = selected.get_hits(
+                    query,
+                    k=fetch_k,
+                    mode=mode,
+                    per_file=per_file,
+                    rerank=rerank,
+                    path_prefix=path_prefix,
+                    **searcher_kwargs,
+                )
+            return _filter_hits_by_material(
+                hits, material_val, k, selected_cfg.roots
             )
         finally:
             selected.store.close()
@@ -691,6 +792,7 @@ def get_similar_hits(
     *,
     module: str | None = None,
     week: str | None = None,
+    material: str | None = None,
     cfg: Config | None = None,
     searcher: Searcher | None = None,
     use_service: bool = True,
@@ -699,6 +801,8 @@ def get_similar_hits(
 
     A running service answers first unless ``cfg`` or ``searcher`` is injected
     or ``use_service`` is false; otherwise the configured index is read here.
+    ``material`` filters hits by their inferred material type, over-fetching
+    the underlying query so top-k still fills with matching hits.
     """
     if k <= 0:
         raise SearchError("k must be a positive integer")
@@ -714,6 +818,8 @@ def get_similar_hits(
     since_mtime_ns = parse_since(since)
     module_val = _normalise_module(module)
     week_range = parse_week(week)
+    material_val = normalize_material_type(material)
+    fetch_k = _material_fetch_k(k, material_val)
     similar_kwargs: dict[str, Any] = {}
     if module_val is not None:
         similar_kwargs["module"] = module_val
@@ -725,10 +831,10 @@ def get_similar_hits(
         use_service
         and cfg is None
         and searcher is None
-        and k <= LIMITS["k_max"]
+        and fetch_k <= LIMITS["k_max"]
         and per_file <= LIMITS["per_file_max"]
     ):
-        wire: dict[str, Any] = {"path": str(target_path), "k": k, "per_file": per_file}
+        wire: dict[str, Any] = {"path": str(target_path), "k": fetch_k, "per_file": per_file}
         for name, value in (
             ("path_prefix", path_prefix),
             ("kind", kind),
@@ -740,15 +846,17 @@ def get_similar_hits(
                 wire[name] = value
         service_hits = _service_hits("similar", wire, selected_cfg)
         if service_hits is not None:
-            return service_hits
+            return _filter_hits_by_material(
+                service_hits, material_val, k, selected_cfg.roots
+            )
 
     if searcher is not None:
         vectors = _vectors_for_target(
             target_path, searcher.store, searcher.embedder, selected_cfg
         )
-        return searcher.similar(
+        hits = searcher.similar(
             vectors,
-            k=k,
+            k=fetch_k,
             per_file=per_file,
             path_prefix=path_prefix,
             kind=kind_val,
@@ -756,6 +864,7 @@ def get_similar_hits(
             exclude_path=str(target_path),
             **similar_kwargs,
         )
+        return _filter_hits_by_material(hits, material_val, k, selected_cfg.roots)
 
     log_event(
         _LOGGER,
@@ -782,15 +891,18 @@ def get_similar_hits(
             if not vectors:
                 return []
             local_searcher = Searcher(store, None)  # type: ignore[arg-type]
-            return local_searcher.similar(
+            hits = local_searcher.similar(
                 vectors,
-                k=k,
+                k=fetch_k,
                 per_file=per_file,
                 path_prefix=path_prefix,
                 kind=kind_val,
                 since_mtime_ns=since_mtime_ns,
                 exclude_path=str(target_path),
                 **similar_kwargs,
+            )
+            return _filter_hits_by_material(
+                hits, material_val, k, selected_cfg.roots
             )
         finally:
             store.close()
@@ -801,6 +913,9 @@ def _hit_to_json_dict(hit: Hit) -> dict[str, Any]:
     if data.get("explain") is None:
         data.pop("explain", None)
     data["highlights"] = [[int(a), int(b)] for a, b in hit.highlights]
+    material = infer_material_type(Path(hit.path))
+    if material is not None:
+        data["material_type"] = material
     return data
 
 
@@ -878,6 +993,9 @@ def _echo_hits(
     for hit in hits:
         label = _hit_label_prefix(hit)
         typer_module.echo(f"{label}{hit.path}  ({hit.locator})  {hit.score:.4f}")
+        material = infer_material_type(Path(hit.path))
+        if material is not None:
+            typer_module.echo(f"  material: {_material_display(material)}")
         if explain and hit.explain is not None:
             typer_module.echo(_format_explain_line(hit.explain))
         typer_module.echo(_format_snippet(typer_module, hit))
@@ -940,6 +1058,11 @@ def _build_search_command(typer_module: Any) -> Any:
         week: str | None = typer_module.Option(
             None, "--week", help="Filter by week N or inclusive range N-M."
         ),
+        material: str | None = typer_module.Option(
+            None,
+            "--material",
+            help="Filter by inferred material type (lecture, notes, past paper, coursework or lab).",
+        ),
         as_json: bool = typer_module.Option(
             False, "--json", help="Emit results as JSON."
         ),
@@ -962,9 +1085,12 @@ def _build_search_command(typer_module: Any) -> Any:
             filter_kwargs["module"] = module
         if week is not None:
             filter_kwargs["week"] = week
+        if material is not None:
+            filter_kwargs["material"] = material
         extra = dict(filter_kwargs)
         if explain:
             extra["explain"] = True
+        _reset_did_you_mean()
         try:
             hits = get_hits(
                 query,
@@ -1003,6 +1129,9 @@ def _build_search_command(typer_module: Any) -> Any:
                 command="search",
             )
 
+        did_you_mean = _take_did_you_mean()
+        if not as_json and did_you_mean:
+            typer_module.echo(f"Did you mean: {', '.join(did_you_mean)}?")
         _echo_hits(
             typer_module,
             hits,

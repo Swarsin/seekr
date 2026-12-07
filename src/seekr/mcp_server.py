@@ -14,7 +14,8 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, NoReturn, TextIO
 
 from . import __version__, pathnorm
-from .filters import VALID_KINDS
+from .course import MATERIAL_TYPES, infer_material_type
+from .filters import VALID_KINDS, normalize_material_type
 from .logging_config import log_event
 from .spread import SPREAD_CANDIDATES, compute_spread, spread_to_dict
 
@@ -27,6 +28,7 @@ __all__ = ["McpServer", "read_modules", "read_section"]
 _LOGGER = logging.getLogger(__name__)
 _DEFAULT_PROTOCOL_VERSION = "2024-11-05"
 _KIND_ENUM = sorted(VALID_KINDS)
+_MATERIAL_ENUM = list(MATERIAL_TYPES)
 _MODULES_URI = "seekr://modules"
 _SECTION_CONTEXT_DEFAULT = 1
 _SECTION_CONTEXT_MAX = 5
@@ -72,6 +74,14 @@ _TOOLS: list[dict[str, Any]] = [
                     "type": "string",
                     "description": "Optional week number ('4') or inclusive range ('3-5').",
                 },
+                "material": {
+                    "type": "string",
+                    "enum": _MATERIAL_ENUM,
+                    "description": (
+                        "Optional material type filter: lecture, notes, past "
+                        "paper, coursework or lab."
+                    ),
+                },
                 "explain": {
                     "type": "boolean",
                     "default": False,
@@ -116,6 +126,14 @@ _TOOLS: list[dict[str, Any]] = [
                 "week": {
                     "type": "string",
                     "description": "Optional week number ('4') or inclusive range ('3-5').",
+                },
+                "material": {
+                    "type": "string",
+                    "enum": _MATERIAL_ENUM,
+                    "description": (
+                        "Optional material type filter: lecture, notes, past "
+                        "paper, coursework or lab."
+                    ),
                 },
             },
             "required": ["path"],
@@ -572,6 +590,11 @@ def _hit_to_dict(hit: Any) -> dict[str, Any]:
         data.pop("explain", None)
     raw_highlights = data.get("highlights") or ()
     data["highlights"] = [[int(a), int(b)] for a, b in raw_highlights]
+    raw_path = data.get("path")
+    if isinstance(raw_path, str) and raw_path:
+        material = infer_material_type(Path(raw_path))
+        if material is not None:
+            data["material_type"] = material
     return data
 
 
@@ -824,6 +847,9 @@ class McpServer:
         since = _optional_str(arguments.get("since"), "since")
         module = _optional_str(arguments.get("module"), "module")
         week = _optional_str(arguments.get("week"), "week")
+        material = normalize_material_type(
+            _optional_str(arguments.get("material"), "material")
+        )
         explain = _optional_bool(arguments.get("explain"), "explain", default=False)
         spread = _optional_bool(arguments.get("spread"), "spread", default=False)
 
@@ -836,6 +862,8 @@ class McpServer:
             filter_kwargs["module"] = module
         if week is not None:
             filter_kwargs["week"] = week
+        if material is not None:
+            filter_kwargs["material"] = material
 
         extra = dict(filter_kwargs)
         if explain:
@@ -888,11 +916,16 @@ class McpServer:
         since = _optional_str(arguments.get("since"), "since")
         module = _optional_str(arguments.get("module"), "module")
         week = _optional_str(arguments.get("week"), "week")
+        material = normalize_material_type(
+            _optional_str(arguments.get("material"), "material")
+        )
         extra_similar: dict[str, Any] = {}
         if module is not None:
             extra_similar["module"] = module
         if week is not None:
             extra_similar["week"] = week
+        if material is not None:
+            extra_similar["material"] = material
         return self._similar_fn(
             target,
             k=k,
