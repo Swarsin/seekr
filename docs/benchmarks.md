@@ -127,6 +127,28 @@ python bench/drvfs_sync.py --target /tmp/seekr-bench --copies 20
 
 Using `FakeEmbedder(dim=64)` isolates filesystem walk/stat/extract overhead from neural model inference. Cross-OS `9p`/DrvFS metadata and read calls make initial extraction ~`22x` slower and no-op `stat` re-syncs ~`244x` slower than Linux `/tmp`, while keeping `index.db` on the Linux filesystem keeps no-op re-syncs for `500` files under `5 s`. Because `inotify` events do not propagate reliably across `/mnt/c`, `seekr daemon` automatically selects polling (`PollingObserver`, default `poll_interval_seconds = 15`) for paths on `9p`, `drvfs`, and network mounts.
 
+## Desktop sidecar and installer sizes (development builds)
+
+Measured by the manual `Desktop installers (development)` workflow (`.github/workflows/desktop.yml`, run `47738724845` at commit `45b694f`, seekr 0.3.1, unsigned). Sizes are decimal MB from `packaging/check_size.py`, which counts each file once and ignores symlinks. Each frozen sidecar passed `packaging/smoke_sidecar.py` (real PDF, DOCX and PPTX extraction, search and EOF shutdown) before bundling. Gates: sidecar ≤ 400 MB; each installer ≤ 500 MB, target ≤ 300 MB.
+
+| Target | Runner | Frozen sidecar | Installer |
+| --- | --- | ---: | ---: |
+| macOS arm64 | `macos-15` | 368.09 MB | `.dmg` 200.55 MB |
+| macOS x86_64 | `macos-15-intel` | 370.53 MB | `.dmg` 209.64 MB |
+| Windows x64 | `windows-2022` | 352.19 MB | NSIS `-setup.exe` 136.48 MB; `.msi` 177.74 MB |
+
+The Intel macOS build pins `onnxruntime==1.23.2` and `pymupdf==1.28.2`, the last releases with Intel macOS wheels (arm64 and Windows use onnxruntime 1.32.0 and PyMuPDF 2.2). Unpinned, pip spent 22–25 minutes trying to build newer PyMuPDF releases from source before falling back to the same versions; pinned, the install takes about 1 minute.
+
+What changed the sizes:
+
+| Change | Before | After |
+| --- | ---: | ---: |
+| Size gate stops following symlinks (local macOS arm64 sidecar, same files) | 472.61 MB | 427.70 MB |
+| Sidecar excludes `hf_xet` and PyMuPDF's optional `layout` ML models (local macOS arm64 build) | 427.70 MB sidecar / 246.48 MB `.dmg` | 368.01 MB sidecar / 200.53 MB `.dmg` |
+| Windows embeds the WebView2 bootstrapper instead of the offline installer | `.msi` 470.86 MB / `-setup.exe` 433.28 MB | `.msi` 177.74 MB / `-setup.exe` 136.48 MB |
+
+Also excluding PIL would save another 11 MB (356.80 MB local macOS arm64 sidecar), but python-pptx imports it unconditionally and the smoke test's `.pptx` failed to index, so PIL stays.
+
 ## Design Decisions & What Did Not Work
 
 ### What works well
