@@ -24,7 +24,11 @@ if __name__ == "__main__":
         text=True, encoding="utf-8",
     )
     info = json.loads(child.stdout.readline())
-    if info["event"] != "ready" or info["pid"] != child.pid:
+    # Don't compare info["pid"] with child.pid: in a Windows venv, sys.executable
+    # is a launcher that runs the real interpreter as its own child, so the
+    # service reports a different PID. The test proves ownership instead by
+    # matching the PID against service.json in its private SEEKR_STATE_DIR.
+    if info["event"] != "ready":
         child.kill()
         child.wait()
         raise RuntimeError("test parent did not create its own service")
