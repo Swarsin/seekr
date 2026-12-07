@@ -791,6 +791,9 @@ class Searcher:
         path_filter: Callable[[str], bool] | None = None,
     ) -> list[Hit]:
         """Return up to ``k`` hits, capped per file and optionally filtered."""
+        extra: dict[str, Any] = {}
+        if path_filter is not None:
+            extra["path_filter"] = path_filter
         return self.get_hits(
             query,
             k=k,
@@ -803,7 +806,7 @@ class Searcher:
             since_mtime_ns=since_mtime_ns,
             module=module,
             week_range=week_range,
-            path_filter=path_filter,
+            **extra,
         )
 
     def get_hits(
@@ -823,6 +826,9 @@ class Searcher:
         path_filter: Callable[[str], bool] | None = None,
     ) -> list[Hit]:
         """Pure retrieval entry point shared by the CLI and future ``pick``."""
+        extra: dict[str, Any] = {}
+        if path_filter is not None:
+            extra["path_filter"] = path_filter
         return self.search_with_metadata(
             query,
             k=k,
@@ -835,7 +841,7 @@ class Searcher:
             since_mtime_ns=since_mtime_ns,
             module=module,
             week_range=week_range,
-            path_filter=path_filter,
+            **extra,
         ).hits
 
     def search_with_metadata(

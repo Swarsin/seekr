@@ -1938,3 +1938,125 @@ class MaterialRootsSnapshotTests(unittest.TestCase):
             {hit["path"]: hit["material_type"] for hit in parsed},
             {str(self.paper): "past_paper", str(self.lecture): "lecture"},
         )
+
+
+class SearcherUnfilteredOverrideCompatTests(unittest.TestCase):
+    """Legacy Searcher subclasses without a path_filter kwarg still work unfiltered."""
+
+    def test_search_omits_unset_path_filter_for_legacy_get_hits_override(self) -> None:
+        from seekr.search import Searcher
+
+        seen_kwargs: dict[str, Any] = {}
+
+        class LegacyGetHitsSearcher(Searcher):
+            def get_hits(
+                self,
+                query: str,
+                k: int = 10,
+                mode: str = "hybrid",
+                per_file: int = 2,
+                rerank: bool = False,
+                path_prefix: str | None = None,
+                *,
+                explain: bool = False,
+                kind: str | None = None,
+                since_mtime_ns: int | None = None,
+                module: str | None = None,
+                week_range: tuple[int, int] | None = None,
+            ) -> list[Any]:
+                seen_kwargs["query"] = query
+                seen_kwargs["k"] = k
+                return []
+
+        searcher = LegacyGetHitsSearcher(mock.MagicMock(), mock.MagicMock())
+        self.assertEqual(searcher.search("gradients", k=3), [])
+        self.assertEqual(seen_kwargs, {"query": "gradients", "k": 3})
+
+    def test_get_hits_omits_unset_path_filter_for_legacy_metadata_override(self) -> None:
+        from seekr.search import Searcher, SearchOutcome
+
+        seen_kwargs: dict[str, Any] = {}
+
+        class LegacyMetadataSearcher(Searcher):
+            def search_with_metadata(
+                self,
+                query: str,
+                k: int = 10,
+                mode: str = "hybrid",
+                per_file: int = 2,
+                rerank: bool = False,
+                path_prefix: str | None = None,
+                *,
+                explain: bool = False,
+                kind: str | None = None,
+                since_mtime_ns: int | None = None,
+                module: str | None = None,
+                week_range: tuple[int, int] | None = None,
+                correct_typos: bool = True,
+            ) -> SearchOutcome:
+                seen_kwargs["query"] = query
+                seen_kwargs["k"] = k
+                return SearchOutcome(hits=[])
+
+        searcher = LegacyMetadataSearcher(mock.MagicMock(), mock.MagicMock())
+        self.assertEqual(searcher.get_hits("gradients", k=4), [])
+        self.assertEqual(seen_kwargs, {"query": "gradients", "k": 4})
+
+
+@unittest.skipUnless(_HAS_REAL_INDEX and _HAS_TYPER, _REAL_INDEX_REASON)
+class ServiceRerankMaterialBypassTests(unittest.TestCase):
+    """Combined material + rerank bypasses wire shortcuts to filter before reranking."""
+
+    def test_cli_and_mcp_bypass_wire_service_and_daemon_for_material_rerank(self) -> None:
+        from seekr import cli_search
+        from seekr.mcp_server import McpServer
+        from seekr.rerank import FakeReranker
+        from seekr.search import Hit
+
+        base = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        root = base / "course"
+        _lectures, deep_paper = _write_crowded_course(root)
+        early_paper = root / "exams" / "early_exam.md"
+        early_paper.parent.mkdir(parents=True, exist_ok=True)
+        early_paper.write_text(f"{_QUERY} {_QUERY} early\n", encoding="utf-8")
+
+        cfg = _index_course(base, root)
+        self.enterContext(
+            _offline_index(cfg, reranker=FakeReranker({"filler": 9.0, "early": 0.0}))
+        )
+
+        # Simulate a live loopback service / daemon that reranked its top-30
+        # unfiltered candidates and returned only the weak early past paper.
+        wire_hit = Hit(
+            chunk_id=1,
+            path=str(early_paper),
+            loc_start=1,
+            locator="lines 1-1",
+            snippet=f"{_QUERY} early",
+            score=0.0,
+            kind="markdown",
+        )
+        with (
+            mock.patch("seekr.cli_search._service_hits", return_value=[wire_hit]) as svc,
+            mock.patch("seekr.cli_search._daemon_search", return_value=[wire_hit]) as daemon,
+        ):
+            cli_hits = cli_search.get_hits(
+                _QUERY,
+                k=1,
+                mode="keyword",
+                rerank=True,
+                material="past-paper",
+            )
+            self.assertEqual([hit.path for hit in cli_hits], [str(deep_paper)])
+
+            resp = _mcp_tool_call(
+                McpServer(),
+                "search",
+                {"query": _QUERY, "k": 1, "mode": "keyword", "rerank": True, "material": "past-paper"},
+            )
+            self.assertFalse(resp["result"]["isError"], resp)
+            mcp_payload = json.loads(resp["result"]["content"][0]["text"])
+            self.assertEqual([hit["path"] for hit in mcp_payload], [str(deep_paper)])
+            self.assertEqual(mcp_payload[0]["material_type"], "past_paper")
+            self.assertEqual(svc.call_count, 0)
+            self.assertEqual(daemon.call_count, 0)

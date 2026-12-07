@@ -753,6 +753,7 @@ def get_hits(
         and cfg is None
         and embedder is None
         and reranker is None
+        and not (accepts is not None and rerank)
     ):
         wire = _wire_search_request(
             query,
@@ -774,7 +775,7 @@ def get_hits(
                 if settled is not None:
                     return settled
 
-    if use_daemon:
+    if use_daemon and not (accepts is not None and rerank):
         daemon_hits = _daemon_search(
             selected_cfg,
             query,
