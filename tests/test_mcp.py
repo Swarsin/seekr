@@ -10,13 +10,14 @@ import sqlite3
 import subprocess
 import sys
 import unittest
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 from unittest import mock
 
 from _platform import short_tempdir
+from seekr import cli_search, pathnorm
 from seekr.config import Config
 from seekr.embed import FakeEmbedder
 from seekr.indexer import Indexer
@@ -62,6 +63,25 @@ def _fake_vector_backend() -> Iterator[None]:
         mock.patch("seekr.store._serialize_vector", serialize),
     ):
         yield
+
+
+class _InterleavingConnection:
+    """Read-only connection proxy that commits a write between two queries."""
+
+    def __init__(
+        self, real: sqlite3.Connection, trigger_sql: str, write: Callable[[], None]
+    ) -> None:
+        self._real = real
+        self._trigger_sql = trigger_sql
+        self._write = write
+
+    def execute(self, sql: str, params: object = ()) -> Any:
+        if self._trigger_sql in sql:
+            self._write()
+        return self._real.execute(sql, params)
+
+    def close(self) -> None:
+        self._real.close()
 
 
 class McpProtocolTests(unittest.TestCase):
@@ -648,6 +668,132 @@ class _SectionIndexTestCase(unittest.TestCase):
 
 @unittest.skipUnless(_has_fts5(), "FTS5 is required for the index fixtures")
 class McpGetSectionReaderTests(_SectionIndexTestCase):
+    def setUp(self) -> None:
+        super().setUp()
+        # Plain text has no headings, so every chunk stores an empty locator.
+        self.plain_path = str((self.base / "ml" / "week4" / "plain.txt").resolve())
+        self.add_document(
+            self.plain_path,
+            [
+                ChunkSpec(text="plain alpha text", locator="", loc_start=0.0),
+                ChunkSpec(text="plain beta text", locator="", loc_start=0.0),
+                ChunkSpec(text="plain gamma text", locator="", loc_start=0.0),
+            ],
+            kind="text",
+            module="ml",
+            week=4,
+        )
+
+    def test_read_section_empty_locator_matches_plain_text_chunks(self) -> None:
+        payload = read_section(self.plain_path, locator="", context_chunks=0, cfg=self.cfg)
+        self.assertEqual(payload["total_chunks"], 3)
+        self.assertEqual([c["chunk_index"] for c in payload["chunks"]], [0, 1, 2])
+        self.assertEqual(
+            [c["text"] for c in payload["chunks"]],
+            ["plain alpha text", "plain beta text", "plain gamma text"],
+        )
+        # An empty locator must not swallow chunks that have real locators.
+        with self.assertRaises(LookupError) as ctx:
+            read_section(self.pages_path, locator="", cfg=self.cfg)
+        self.assertIn("available locators", str(ctx.exception))
+
+    def test_read_section_path_only_anchors_at_first_chunk(self) -> None:
+        payload = read_section(self.plain_path, cfg=self.cfg)
+        self.assertEqual([c["chunk_index"] for c in payload["chunks"]], [0, 1])
+        payload = read_section(self.plain_path, context_chunks=0, cfg=self.cfg)
+        self.assertEqual([c["chunk_index"] for c in payload["chunks"]], [0])
+
+    def test_read_section_reads_one_consistent_snapshot(self) -> None:
+        def concurrent_write() -> None:
+            writer = sqlite3.connect(str(self.db_path))
+            try:
+                writer.execute(
+                    "INSERT INTO chunks(doc_id, text, text_sha, locator, loc_start) "
+                    "VALUES (?, ?, ?, ?, ?)",
+                    (1, "late page four chunk", "late-sha", "p.4", 4.0),
+                )
+                writer.commit()
+            finally:
+                writer.close()
+
+        real_open = cli_search._read_only_connection
+
+        def open_proxy(db_path: Path) -> Any:
+            return _InterleavingConnection(
+                real_open(db_path),
+                "SELECT locator, text FROM chunks",
+                concurrent_write,
+            )
+
+        with (
+            mock.patch.object(cli_search, "_read_only_connection", open_proxy),
+            mock.patch(
+                "seekr.mcp_server._read_only_connection", open_proxy, create=True
+            ),
+        ):
+            payload = read_section(
+                self.pages_path, locator="p.4", context_chunks=0, cfg=self.cfg
+            )
+        self.assertEqual(payload["total_chunks"], 5)
+        self.assertNotIn(
+            "late page four chunk", [c["text"] for c in payload["chunks"]]
+        )
+
+    def test_read_section_exact_path_match_avoids_filesystem_probe(self) -> None:
+        real_resolve = Path.resolve
+
+        def refusing_resolve(self: Path, *args: Any, **kwargs: Any) -> Path:
+            if self.name == "book.pdf":
+                raise AssertionError(
+                    "document path was resolved before the database lookup"
+                )
+            return real_resolve(self, *args, **kwargs)
+
+        with mock.patch.object(Path, "resolve", refusing_resolve):
+            payload = read_section(
+                self.pages_path, locator="p.4", context_chunks=0, cfg=self.cfg
+            )
+        self.assertEqual([c["chunk_index"] for c in payload["chunks"]], [1, 2])
+
+    def test_read_section_matches_unicode_normalized_path_variants(self) -> None:
+        nfc = str((self.base / "ml" / "week4" / "caf\u00e9-notes.md").resolve())
+        self.add_document(
+            nfc,
+            [ChunkSpec(text="cafe notes text", locator="§Notes", loc_start=1.0)],
+            module="ml",
+        )
+        nfd = nfc.replace("caf\u00e9", "cafe\u0301")
+        with mock.patch.object(pathnorm, "_PLATFORM", "darwin"):
+            payload = read_section(nfd, locator="§Notes", context_chunks=0, cfg=self.cfg)
+        self.assertEqual(payload["path"], nfc)
+        self.assertEqual([c["text"] for c in payload["chunks"]], ["cafe notes text"])
+
+    def test_read_section_case_folding_follows_platform_rules(self) -> None:
+        mismatched = self.pages_path.replace("book.pdf", "Book.PDF")
+        with (
+            mock.patch.object(pathnorm, "_PLATFORM", "linux"),
+            self.assertRaises(LookupError),
+        ):
+            read_section(mismatched, locator="p.4", cfg=self.cfg)
+        with mock.patch.object(pathnorm, "_PLATFORM", "darwin"):
+            payload = read_section(
+                mismatched, locator="p.4", context_chunks=0, cfg=self.cfg
+            )
+        self.assertEqual([c["chunk_index"] for c in payload["chunks"]], [1, 2])
+
+    def test_readers_reuse_the_shared_read_only_connection(self) -> None:
+        real_open = cli_search._read_only_connection
+        opened: list[Path] = []
+
+        def spy(db_path: Path) -> sqlite3.Connection:
+            opened.append(db_path)
+            return real_open(db_path)
+
+        with mock.patch.object(cli_search, "_read_only_connection", spy):
+            read_section(self.pages_path, locator="p.4", context_chunks=0, cfg=self.cfg)
+            read_modules(cfg=self.cfg)
+        self.assertEqual(len(opened), 2)
+
     def test_read_section_by_locator_returns_run_with_context(self) -> None:
         payload = read_section(self.pages_path, locator="p.4", cfg=self.cfg)
         self.assertEqual(payload["path"], self.pages_path)
@@ -871,6 +1017,52 @@ class McpListModulesReaderTests(_SectionIndexTestCase):
         for module in payload["modules"]:
             self.assertEqual(set(module), {"module", "documents", "chunks", "weeks"})
 
+    def test_read_modules_reads_one_consistent_snapshot(self) -> None:
+        def concurrent_write() -> None:
+            writer = sqlite3.connect(str(self.db_path))
+            try:
+                cursor = writer.execute(
+                    "INSERT INTO documents(path, mtime_ns, size, sha256, kind, module, week) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?)",
+                    (
+                        str((self.base / "ml" / "week9" / "late.pdf").resolve()),
+                        1,
+                        1,
+                        "late-sha",
+                        "pdf",
+                        "ml",
+                        9,
+                    ),
+                )
+                writer.execute(
+                    "INSERT INTO chunks(doc_id, text, text_sha, locator, loc_start) "
+                    "VALUES (?, ?, ?, ?, ?)",
+                    (cursor.lastrowid, "late chunk", "late-sha", "p.1", 1.0),
+                )
+                writer.commit()
+            finally:
+                writer.close()
+
+        real_open = cli_search._read_only_connection
+
+        def open_proxy(db_path: Path) -> Any:
+            return _InterleavingConnection(
+                real_open(db_path), "SELECT d.module", concurrent_write
+            )
+
+        with (
+            mock.patch.object(cli_search, "_read_only_connection", open_proxy),
+            mock.patch(
+                "seekr.mcp_server._read_only_connection", open_proxy, create=True
+            ),
+        ):
+            payload = read_modules(cfg=self.cfg)
+        ml = payload["modules"][0]
+        self.assertEqual(ml["module"], "ml")
+        self.assertEqual(ml["documents"], 4)
+        self.assertEqual(ml["chunks"], 12)
+        self.assertEqual(ml["weeks"], [2, 4])
+
     def test_read_modules_on_empty_index(self) -> None:
         self.assertEqual(read_modules(cfg=self.empty_index_cfg()), {"modules": []})
 
@@ -949,7 +1141,6 @@ class McpSectionToolDispatchTests(unittest.TestCase):
             ({}, "path"),
             ({"path": ""}, "path"),
             ({"path": 42, "chunk_index": 0}, "path"),
-            ({"path": "/d"}, "locator"),
             ({"path": "/d", "locator": "p.1", "chunk_index": 0}, "either"),
             ({"path": "/d", "chunk_index": "3"}, "chunk_index"),
             ({"path": "/d", "chunk_index": True}, "chunk_index"),
@@ -965,6 +1156,41 @@ class McpSectionToolDispatchTests(unittest.TestCase):
             assert resp is not None
             self.assertTrue(resp["result"]["isError"], arguments)
             self.assertIn(fragment, resp["result"]["content"][0]["text"], arguments)
+
+    def test_get_section_path_only_and_empty_locator_dispatch(self) -> None:
+        calls: list[tuple[Any, ...]] = []
+
+        def fake_section(
+            path: str,
+            locator: str | None = None,
+            chunk_index: int | None = None,
+            context_chunks: int = 1,
+        ) -> dict[str, Any]:
+            calls.append((path, locator, chunk_index, context_chunks))
+            return {"path": path, "chunks": [{"chunk_index": 0, "text": "alpha"}]}
+
+        server = McpServer(get_section_fn=fake_section)
+
+        resp = self._call(server, {"path": "/notes/plain.txt"})
+        assert resp is not None
+        self.assertFalse(resp["result"]["isError"], resp)
+        self.assertEqual(calls[-1], ("/notes/plain.txt", None, None, 1))
+
+        resp = self._call(server, {"path": "/notes/plain.txt", "locator": ""})
+        assert resp is not None
+        self.assertFalse(resp["result"]["isError"], resp)
+        self.assertEqual(calls[-1], ("/notes/plain.txt", "", None, 1))
+
+    def test_get_section_description_is_accurate(self) -> None:
+        server = McpServer()
+        response = server.handle_message({"jsonrpc": "2.0", "id": 1, "method": "tools/list"})
+        assert response is not None
+        tools = {tool["name"]: tool for tool in response["result"]["tools"]}
+        description = tools["get_section"]["description"]
+        for term in ("path", "locator", "chunk_index", "context_chunks"):
+            self.assertIn(term, description)
+        for term in ("module", "week", "kind", "since", "rerank"):
+            self.assertNotIn(term, description)
 
     def test_get_section_reader_errors_are_isError(self) -> None:
         def boom(
@@ -1135,13 +1361,19 @@ def _build_course_index(base: Path) -> tuple[Path, Path]:
         + "\n\n# Pruning\n\npruning notes about trees.\n",
         encoding="utf-8",
     )
+    plain = root / "ml" / "week4" / "plain.txt"
+    plain.write_text(
+        " ".join(f"plainword{i:03d}" for i in range(700)) + "\n", encoding="utf-8"
+    )
     (root / "ml" / "week2" / "intro.md").write_text(
         "# Intro\n\nintroductory zirconium notes.\n", encoding="utf-8"
     )
     (root / "stats" / "week1" / "basics.md").write_text(
         "# Basics\n\nbasic statistics notes.\n", encoding="utf-8"
     )
-    (root / "readme.md").write_text("# Readme\n\nunlabeled repository readme.\n", encoding="utf-8")
+    (root / "readme.md").write_text(
+        "# Readme\n\nunlabeled repository readme.\n", encoding="utf-8"
+    )
     db_path = base / "index.db"
     cfg = Config(roots=(root,), db_path=db_path, embed_model="fake")
     store = Store(db_path, "fake", 8, vector_quant="int8")
@@ -1293,8 +1525,8 @@ class SubprocessMcpSectionTests(unittest.TestCase):
         modules = json.loads(modules_resp["content"][0]["text"])["modules"]
         self.assertEqual([m["module"] for m in modules], ["ml", "stats"])
         ml = modules[0]
-        self.assertEqual(ml["documents"], 2)
-        self.assertEqual(ml["chunks"], 4)
+        self.assertEqual(ml["documents"], 3)
+        self.assertEqual(ml["chunks"], 7)
         self.assertEqual(ml["weeks"], [2, 4])
         stats = modules[1]
         self.assertEqual(stats["documents"], 1)
@@ -1368,3 +1600,289 @@ class SubprocessMcpSectionTests(unittest.TestCase):
         self.assertEqual(
             [m["module"] for m in tool_payload["modules"]], ["ml", "stats"]
         )
+
+    def test_seekr_mcp_subprocess_search_to_section_handoff(self) -> None:
+        with short_tempdir("seekr-mcp-hand-") as tmp:
+            base = Path(tmp)
+            root, db_path = _build_course_index(base)
+            plain_path = str((root / "ml" / "week4" / "plain.txt").resolve())
+            trees_path = str((root / "ml" / "week4" / "trees.md").resolve())
+            env = _mcp_subprocess_env(base, db_path, root)
+
+            search_payload = "\n".join(
+                [
+                    json.dumps({"jsonrpc": "2.0", "id": 1, "method": "initialize"}),
+                    json.dumps(
+                        {"jsonrpc": "2.0", "method": "notifications/initialized"}
+                    ),
+                    json.dumps(
+                        {
+                            "jsonrpc": "2.0",
+                            "id": 2,
+                            "method": "tools/call",
+                            "params": {
+                                "name": "search",
+                                "arguments": {
+                                    "query": "plainword100",
+                                    "mode": "keyword",
+                                    "kind": "text",
+                                    "per_file": 1,
+                                },
+                            },
+                        }
+                    ),
+                    json.dumps(
+                        {
+                            "jsonrpc": "2.0",
+                            "id": 3,
+                            "method": "tools/call",
+                            "params": {
+                                "name": "search",
+                                "arguments": {
+                                    "query": "treesword010",
+                                    "mode": "keyword",
+                                    "kind": "markdown",
+                                    "per_file": 1,
+                                },
+                            },
+                        }
+                    ),
+                ]
+            ) + "\n"
+            search_proc = subprocess.run(
+                [sys.executable, "-m", "seekr.cli", "mcp"],
+                input=search_payload,
+                env=env,
+                capture_output=True,
+                text=True,
+                check=False,
+                timeout=20.0,
+            )
+            self.assertEqual(search_proc.returncode, 0, search_proc.stderr)
+            self.assertEqual(search_proc.stderr.strip(), "")
+            search_responses = [
+                json.loads(line)
+                for line in search_proc.stdout.splitlines()
+                if line.strip()
+            ]
+            self.assertEqual([r["id"] for r in search_responses], [1, 2, 3])
+            text_hits = json.loads(search_responses[1]["result"]["content"][0]["text"])
+            md_hits = json.loads(search_responses[2]["result"]["content"][0]["text"])
+            self.assertEqual(len(text_hits), 1)
+            self.assertEqual(len(md_hits), 1)
+            text_hit = text_hits[0]
+            md_hit = md_hits[0]
+            # Plain text hands off an empty locator, markdown a heading locator.
+            self.assertEqual(text_hit["path"], plain_path)
+            self.assertEqual(text_hit["locator"], "")
+            self.assertEqual(md_hit["path"], trees_path)
+            self.assertEqual(md_hit["locator"], "§Trees")
+
+            section_payload = "\n".join(
+                [
+                    json.dumps({"jsonrpc": "2.0", "id": 1, "method": "initialize"}),
+                    json.dumps(
+                        {"jsonrpc": "2.0", "method": "notifications/initialized"}
+                    ),
+                    json.dumps(
+                        {
+                            "jsonrpc": "2.0",
+                            "id": 2,
+                            "method": "tools/call",
+                            "params": {
+                                "name": "get_section",
+                                "arguments": {
+                                    "path": text_hit["path"],
+                                    "locator": text_hit["locator"],
+                                },
+                            },
+                        }
+                    ),
+                    json.dumps(
+                        {
+                            "jsonrpc": "2.0",
+                            "id": 3,
+                            "method": "tools/call",
+                            "params": {
+                                "name": "get_section",
+                                "arguments": {"path": md_hit["path"]},
+                            },
+                        }
+                    ),
+                    json.dumps(
+                        {
+                            "jsonrpc": "2.0",
+                            "id": 4,
+                            "method": "tools/call",
+                            "params": {
+                                "name": "get_section",
+                                "arguments": {
+                                    "path": md_hit["path"],
+                                    "locator": md_hit["locator"],
+                                },
+                            },
+                        }
+                    ),
+                    json.dumps(
+                        {
+                            "jsonrpc": "2.0",
+                            "id": 5,
+                            "method": "tools/call",
+                            "params": {
+                                "name": "get_section",
+                                "arguments": {
+                                    "path": text_hit["path"],
+                                    "chunk_index": 2,
+                                    "context_chunks": 0,
+                                },
+                            },
+                        }
+                    ),
+                ]
+            ) + "\n"
+            section_proc = subprocess.run(
+                [sys.executable, "-m", "seekr.cli", "mcp"],
+                input=section_payload,
+                env=env,
+                capture_output=True,
+                text=True,
+                check=False,
+                timeout=20.0,
+            )
+
+        self.assertEqual(section_proc.returncode, 0, section_proc.stderr)
+        self.assertEqual(section_proc.stderr.strip(), "")
+        responses = [
+            json.loads(line) for line in section_proc.stdout.splitlines() if line.strip()
+        ]
+        self.assertEqual([r["id"] for r in responses], [1, 2, 3, 4, 5])
+
+        plain_resp = responses[1]["result"]
+        self.assertFalse(plain_resp["isError"], plain_resp)
+        body = json.loads(plain_resp["content"][0]["text"])
+        self.assertEqual(body["path"], plain_path)
+        self.assertEqual(body["kind"], "text")
+        self.assertEqual(body["total_chunks"], 3)
+        self.assertEqual([c["chunk_index"] for c in body["chunks"]], [0, 1, 2])
+        self.assertIn("plainword000", body["chunks"][0]["text"])
+
+        start_resp = responses[2]["result"]
+        self.assertFalse(start_resp["isError"], start_resp)
+        body = json.loads(start_resp["content"][0]["text"])
+        self.assertEqual([c["chunk_index"] for c in body["chunks"]], [0, 1])
+
+        trees_resp = responses[3]["result"]
+        self.assertFalse(trees_resp["isError"], trees_resp)
+        body = json.loads(trees_resp["content"][0]["text"])
+        self.assertEqual([c["chunk_index"] for c in body["chunks"]], [0, 1, 2])
+        self.assertEqual([c["locator"] for c in body["chunks"]][:2], ["§Trees", "§Trees"])
+
+        tail_resp = responses[4]["result"]
+        self.assertFalse(tail_resp["isError"], tail_resp)
+        body = json.loads(tail_resp["content"][0]["text"])
+        self.assertEqual([c["chunk_index"] for c in body["chunks"]], [2])
+        self.assertIn("plainword600", body["chunks"][0]["text"])
+
+    def test_seekr_mcp_subprocess_list_modules_on_empty_index(self) -> None:
+        with short_tempdir("seekr-mcp-empty-") as tmp:
+            base = Path(tmp)
+            db_path = base / "index.db"
+            store = Store(db_path, "fake", 8, vector_quant="int8")
+            store.close()
+            root = base / "repo"
+            root.mkdir()
+            payload = "\n".join(
+                [
+                    json.dumps({"jsonrpc": "2.0", "id": 1, "method": "initialize"}),
+                    json.dumps(
+                        {"jsonrpc": "2.0", "method": "notifications/initialized"}
+                    ),
+                    json.dumps(
+                        {
+                            "jsonrpc": "2.0",
+                            "id": 2,
+                            "method": "tools/call",
+                            "params": {"name": "list_modules", "arguments": {}},
+                        }
+                    ),
+                    json.dumps(
+                        {
+                            "jsonrpc": "2.0",
+                            "id": 3,
+                            "method": "tools/call",
+                            "params": {
+                                "name": "get_section",
+                                "arguments": {"path": str(root / "nothing.md")},
+                            },
+                        }
+                    ),
+                ]
+            ) + "\n"
+            proc = subprocess.run(
+                [sys.executable, "-m", "seekr.cli", "mcp"],
+                input=payload,
+                env=_mcp_subprocess_env(base, db_path, root),
+                capture_output=True,
+                text=True,
+                check=False,
+                timeout=20.0,
+            )
+
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(proc.stderr.strip(), "")
+        responses = [json.loads(line) for line in proc.stdout.splitlines() if line.strip()]
+        self.assertEqual([r["id"] for r in responses], [1, 2, 3])
+
+        modules_resp = responses[1]["result"]
+        self.assertFalse(modules_resp["isError"], modules_resp)
+        self.assertEqual(
+            json.loads(modules_resp["content"][0]["text"]), {"modules": []}
+        )
+
+        section_resp = responses[2]["result"]
+        self.assertTrue(section_resp["isError"])
+        self.assertIn("is not indexed", section_resp["content"][0]["text"])
+
+    def test_seekr_mcp_subprocess_verbose_logging_stays_off_stdout(self) -> None:
+        with short_tempdir("seekr-mcp-verbose-") as tmp:
+            base = Path(tmp)
+            root, db_path = _build_course_index(base)
+            payload = "\n".join(
+                [
+                    json.dumps({"jsonrpc": "2.0", "id": 1, "method": "initialize"}),
+                    json.dumps(
+                        {"jsonrpc": "2.0", "method": "notifications/initialized"}
+                    ),
+                    json.dumps(
+                        {
+                            "jsonrpc": "2.0",
+                            "id": 2,
+                            "method": "tools/call",
+                            "params": {"name": "list_modules", "arguments": {}},
+                        }
+                    ),
+                    json.dumps({"jsonrpc": "2.0", "id": 3, "method": "resources/list"}),
+                ]
+            ) + "\n"
+            proc = subprocess.run(
+                [sys.executable, "-m", "seekr.cli", "-v", "mcp"],
+                input=payload,
+                env=_mcp_subprocess_env(base, db_path, root),
+                capture_output=True,
+                text=True,
+                check=False,
+                timeout=20.0,
+            )
+
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        # Verbose diagnostics are real, but they live only on stderr.
+        self.assertIn("mcp.initialize", proc.stderr)
+        self.assertIn("mcp.tool_ok", proc.stderr)
+        responses = [json.loads(line) for line in proc.stdout.splitlines() if line.strip()]
+        self.assertEqual([r["id"] for r in responses], [1, 2, 3])
+        modules_resp = responses[1]["result"]
+        self.assertFalse(modules_resp["isError"], modules_resp)
+        modules = json.loads(modules_resp["content"][0]["text"])["modules"]
+        self.assertEqual([m["module"] for m in modules], ["ml", "stats"])
+        resources = responses[2]["result"]["resources"]
+        self.assertEqual([r["uri"] for r in resources], ["seekr://modules"])

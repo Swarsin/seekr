@@ -7,11 +7,12 @@ import json
 import logging
 import sqlite3
 import sys
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterator, Mapping
+from contextlib import contextmanager
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, NoReturn, TextIO
 
-from . import __version__
+from . import __version__, pathnorm
 from .filters import VALID_KINDS
 from .logging_config import log_event
 from .spread import SPREAD_CANDIDATES, compute_spread, spread_to_dict
@@ -122,11 +123,12 @@ _TOOLS: list[dict[str, Any]] = [
     {
         "name": "get_section",
         "description": (
-            "Fetch the full stored text of a section of an indexed document "
-            "without re-reading or re-embedding the file. Locate the section "
-            "with the locator reported by search (e.g. 'p.4', 'slide 3', "
-            "'§Intro') or with chunk_index, and optionally include "
-            "neighbouring chunks for context."
+            "Fetch the full stored text of a chunk or section of an indexed "
+            "document without re-reading or re-embedding the file. Pass the "
+            "document path and either a locator as reported by search (e.g. "
+            "'p.4', 'slide 3', '§Intro', or '' for plain text), a 0-based "
+            "chunk_index, or neither to read from the start of the document. "
+            "context_chunks adds neighbouring chunks around the match."
         ),
         "inputSchema": {
             "type": "object",
@@ -140,7 +142,8 @@ _TOOLS: list[dict[str, Any]] = [
                     "description": (
                         "Exact chunk locator or a prefix ending at a section "
                         "boundary, e.g. 'p.4' (matches 'p.4', not 'p.40'), "
-                        "'slide 3', or '§Intro' (also matches '§Intro > §Sub')."
+                        "'slide 3', or '§Intro' (also matches '§Intro > §Sub'); "
+                        "'' matches plain-text chunks without headings."
                     ),
                 },
                 "chunk_index": {
@@ -216,14 +219,14 @@ def _optional_context(value: object) -> int:
     return max(0, min(_SECTION_CONTEXT_MAX, value))
 
 
-def _read_only_connection(db_path: Path) -> sqlite3.Connection:
-    """Open a read-only connection to the index database."""
+@contextmanager
+def _read_transaction(conn: sqlite3.Connection) -> Iterator[None]:
+    """Pin every SELECT on *conn* to one consistent SQLite snapshot."""
+    conn.execute("BEGIN")
     try:
-        return sqlite3.connect(
-            f"{db_path.resolve().as_uri()}?mode=ro", uri=True, timeout=5.0
-        )
-    except sqlite3.Error as exc:
-        raise OSError(f"cannot open index database {db_path}: {exc}") from exc
+        yield
+    finally:
+        conn.execute("ROLLBACK")
 
 
 def _index_schema_version(conn: sqlite3.Connection) -> int:
@@ -246,30 +249,21 @@ def _index_schema_version(conn: sqlite3.Connection) -> int:
     return version
 
 
-def _find_document(
-    conn: sqlite3.Connection, path: str
-) -> tuple[int, str, str, str | None, int | None] | None:
-    """Return ``(doc_id, path, kind, module, week)`` for an indexed *path*."""
-    candidates = [str(path)]
-    expanded = str(Path(path).expanduser())
-    if expanded not in candidates:
-        candidates.append(expanded)
-    resolved = str(Path(path).expanduser().resolve(strict=False))
-    if resolved not in candidates:
-        candidates.append(resolved)
-    placeholders = ", ".join("?" for _ in candidates)
-    sql = "SELECT id, path, kind, module, week FROM documents"
-    row = conn.execute(
-        f"{sql} WHERE path IN ({placeholders})", candidates
-    ).fetchone()
-    if row is None:
-        # Stored paths are resolved absolutes; ASCII-folded comparison as a
-        # last resort mirrors the store's case-insensitive path handling.
-        row = conn.execute(
-            f"{sql} WHERE path = ? COLLATE NOCASE", (resolved,)
-        ).fetchone()
-    if row is None:
+_DOCUMENT_SQL = "SELECT id, path, kind, module, week FROM documents"
+
+
+def _document_row(
+    conn: sqlite3.Connection, candidates: list[str]
+) -> tuple[Any, ...] | None:
+    if not candidates:
         return None
+    placeholders = ", ".join("?" for _ in candidates)
+    return conn.execute(
+        f"{_DOCUMENT_SQL} WHERE path IN ({placeholders})", candidates
+    ).fetchone()
+
+
+def _document_tuple(row: tuple[Any, ...]) -> tuple[int, str, str, str | None, int | None]:
     return (
         int(row[0]),
         str(row[1]),
@@ -277,6 +271,43 @@ def _find_document(
         str(row[3]) if row[3] is not None else None,
         int(row[4]) if row[4] is not None else None,
     )
+
+
+def _find_document(
+    conn: sqlite3.Connection, path: str
+) -> tuple[int, str, str, str | None, int | None] | None:
+    """Return ``(doc_id, path, kind, module, week)`` for an indexed *path*.
+
+    The database is checked first with the caller's exact string, so a path
+    taken from a search hit resolves without touching the filesystem.
+    Expanded, resolved and Unicode-normalised variants follow.  Letter case
+    is folded only on platforms whose filesystem ignores it, mirroring the
+    store's path rules.
+    """
+    raw = str(path)
+    row = _document_row(conn, [raw])
+    if row is not None:
+        return _document_tuple(row)
+
+    expanded = str(Path(raw).expanduser())
+    resolved = str(Path(expanded).resolve(strict=False))
+    variants: list[str] = []
+    for value in (expanded, resolved):
+        for candidate in (value, pathnorm.normalize_unicode(value)):
+            if candidate != raw and candidate not in variants:
+                variants.append(candidate)
+    row = _document_row(conn, variants)
+    if row is not None:
+        return _document_tuple(row)
+
+    if pathnorm.case_insensitive():
+        row = conn.execute(
+            f"{_DOCUMENT_SQL} WHERE lower(path) = lower(?)",
+            (pathnorm.normalize_unicode(resolved),),
+        ).fetchone()
+        if row is not None:
+            return _document_tuple(row)
+    return None
 
 
 def _raise_not_indexed(path: str) -> NoReturn:
@@ -305,6 +336,10 @@ def _locator_prefix_match(locator: str, value: str) -> bool:
 
 
 def _match_indices(locators: list[str], value: str) -> list[int]:
+    if not value:
+        # Plain text without headings stores an empty locator; an empty query
+        # matches exactly those chunks rather than every chunk.
+        return [index for index, locator in enumerate(locators) if not locator]
     matched = [
         index
         for index, locator in enumerate(locators)
@@ -346,11 +381,13 @@ def read_section(
 
     The section's rows are read straight from the index database: no embedding
     model is loaded and no network call is made.  ``locator`` matches chunks
-    whose locator equals it or extends it at a section boundary; a plain
-    ``chunk_index`` selects one chunk by its 0-based position in the document.
-    Matched chunks are returned together with up to ``context_chunks``
-    neighbours on each side.
+    whose locator equals it or extends it at a section boundary (an empty
+    locator matches the empty locators of plain text); a ``chunk_index``
+    selects one chunk by its 0-based position in the document.  With neither
+    given the read anchors at the first chunk.  Matched chunks are returned
+    together with up to ``context_chunks`` neighbours on each side.
     """
+    from .cli_search import _read_only_connection
     from .config import load_config
     from .lifecycle import lifecycle_lock
 
@@ -360,6 +397,8 @@ def read_section(
         chunk_index is not None and chunk_index < 0
     ):
         raise ValueError("chunk_index must be a non-negative integer")
+    if locator is not None:
+        locator = locator.strip()
     context = max(0, min(_SECTION_CONTEXT_MAX, int(context_chunks)))
 
     selected_cfg = cfg if cfg is not None else load_config()
@@ -369,15 +408,16 @@ def read_section(
     with lifecycle_lock(db_path, shared=True):
         conn = _read_only_connection(db_path)
         try:
-            _index_schema_version(conn)
-            document = _find_document(conn, str(path))
-            if document is None:
-                _raise_not_indexed(str(path))
-            doc_id, doc_path, kind, module, week = document
-            rows = conn.execute(
-                "SELECT locator, text FROM chunks WHERE doc_id = ? ORDER BY id",
-                (doc_id,),
-            ).fetchall()
+            with _read_transaction(conn):
+                _index_schema_version(conn)
+                document = _find_document(conn, str(path))
+                if document is None:
+                    _raise_not_indexed(str(path))
+                doc_id, doc_path, kind, module, week = document
+                rows = conn.execute(
+                    "SELECT locator, text FROM chunks WHERE doc_id = ? ORDER BY id",
+                    (doc_id,),
+                ).fetchall()
         finally:
             conn.close()
 
@@ -390,16 +430,15 @@ def read_section(
                 f"no chunk with locator {locator!r} in {doc_path}; "
                 f"available locators: {_available_locators([item[0] for item in chunks])}"
             )
-    elif chunk_index is not None:
-        if chunk_index >= total:
+    else:
+        index = chunk_index if chunk_index is not None else 0
+        if index >= total:
             valid = f"valid range 0-{total - 1}" if total else "no chunks"
             raise LookupError(
-                f"chunk_index {chunk_index} is out of range: {doc_path} "
+                f"chunk_index {index} is out of range: {doc_path} "
                 f"has {total} chunks ({valid})"
             )
-        matched = [chunk_index]
-    else:
-        raise ValueError("pass a 'locator' or a 'chunk_index'")
+        matched = [index]
 
     selected = sorted(
         {
@@ -437,6 +476,7 @@ def read_modules(*, cfg: Config | None = None) -> dict[str, Any]:
     Reads the index database directly (no embedding model, no network).  An
     empty or missing index yields an empty module list, not an error.
     """
+    from .cli_search import _read_only_connection
     from .config import load_config
     from .lifecycle import lifecycle_lock
 
@@ -447,16 +487,17 @@ def read_modules(*, cfg: Config | None = None) -> dict[str, Any]:
     with lifecycle_lock(db_path, shared=True):
         conn = _read_only_connection(db_path)
         try:
-            _index_schema_version(conn)
-            doc_rows = conn.execute(
-                "SELECT module, week, COUNT(*) FROM documents "
-                "WHERE module IS NOT NULL GROUP BY module, week"
-            ).fetchall()
-            chunk_rows = conn.execute(
-                "SELECT d.module, COUNT(c.id) FROM documents AS d "
-                "LEFT JOIN chunks AS c ON c.doc_id = d.id "
-                "WHERE d.module IS NOT NULL GROUP BY d.module"
-            ).fetchall()
+            with _read_transaction(conn):
+                _index_schema_version(conn)
+                doc_rows = conn.execute(
+                    "SELECT module, week, COUNT(*) FROM documents "
+                    "WHERE module IS NOT NULL GROUP BY module, week"
+                ).fetchall()
+                chunk_rows = conn.execute(
+                    "SELECT d.module, COUNT(c.id) FROM documents AS d "
+                    "LEFT JOIN chunks AS c ON c.doc_id = d.id "
+                    "WHERE d.module IS NOT NULL GROUP BY d.module"
+                ).fetchall()
         finally:
             conn.close()
 
@@ -747,12 +788,8 @@ class McpServer:
         if not path.strip():
             raise ValueError("path must be a non-empty string")
         locator = _optional_str(arguments.get("locator"), "locator")
-        if locator is not None and not locator.strip():
-            raise ValueError("locator must be a non-empty string")
         chunk_index = _optional_index(arguments.get("chunk_index"), "chunk_index")
         context = _optional_context(arguments.get("context_chunks"))
-        if locator is None and chunk_index is None:
-            raise ValueError("get_section requires a 'locator' or a 'chunk_index'")
         if locator is not None and chunk_index is not None:
             raise ValueError("pass either 'locator' or 'chunk_index', not both")
         payload = self._get_section_fn(path, locator, chunk_index, context)
