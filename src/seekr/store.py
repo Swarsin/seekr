@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 import math
+import re
 import sqlite3
 import string
 import threading
@@ -28,6 +29,51 @@ _FETCH_BATCH = 800
 _VEC0_MAX_K = 4096
 VECTOR_QUANTS = frozenset({"float32", "int8"})
 SCHEMA_VERSION = 3
+
+# The exact shape ``seekr.search.fts_query`` emits: quoted bare words joined by
+# OR.  Only this shape is answered in tiers; any other MATCH expression runs
+# as written.
+_ANY_TERM_QUERY_RE = re.compile(r'\s*"\w+"(?:\s+OR\s+"\w+")+\s*')
+_QUOTED_TERM_RE = re.compile(r'"(\w+)"')
+# The scaffolding of a question: articles, pronouns, auxiliaries and question
+# words.  Prepositions, conjunctions and negations are left out on purpose, as
+# they double as keywords and operators ("in", "for", "while", "not", ...).
+_FUNCTION_WORDS = frozenset(
+    {
+        *("a", "an", "the", "of", "to"),
+        *("i", "me", "my", "we", "our", "you", "your", "he", "him", "his"),
+        *("she", "her", "it", "its", "they", "them", "their"),
+        *("am", "is", "are", "was", "were", "be", "been", "being"),
+        *("have", "has", "had", "do", "does", "did"),
+        *("can", "could", "would", "should"),
+        *("what", "which", "who", "when", "where", "why", "how"),
+    }
+)
+_MATCH_COUNT_SQL = (
+    "SELECT count(*) FROM (SELECT 1 FROM chunks_fts WHERE chunks_fts MATCH ? LIMIT ?)"
+)
+# A connection-local view of the FTS index terms.  It lives in the temp schema,
+# so creating it never writes to the index database.
+_TERM_INDEX_SQL = (
+    "CREATE VIRTUAL TABLE IF NOT EXISTS temp.seekr_fts_terms "
+    "USING fts5vocab('main', 'chunks_fts', 'instance')"
+)
+# One row per term occurrence, in term order.  Most terms are rare, so a small
+# batch read after one seek usually spans several of them.
+_NEXT_TERMS_SQL = "SELECT term, doc FROM temp.seekr_fts_terms WHERE term >= ? LIMIT ?"
+_TERM_BATCH = 32
+# Tokens hold letters and digits only, so these sort directly after a term and
+# after every term sharing a prefix.
+_AFTER_TERM = "\x01"
+_AFTER_PREFIX = "\U0010ffff"
+_MATCH_SYNTAX_ERROR_MARKERS = (
+    "fts5",
+    "syntax",
+    "unterminated string",
+    "no such column:",
+    "unknown special query",
+    "malformed match",
+)
 
 _SCHEMA_SQL = """
 CREATE TABLE IF NOT EXISTS documents (
@@ -253,6 +299,36 @@ _ASCII_LOWER = str.maketrans(string.ascii_uppercase, string.ascii_lowercase)
 _LIKE_ESCAPE = "!"
 
 
+def _is_match_syntax_error(exc: sqlite3.OperationalError) -> bool:
+    """Return whether *exc* reports a malformed MATCH expression."""
+    message = str(exc).lower()
+    return any(marker in message for marker in _MATCH_SYNTAX_ERROR_MARKERS)
+
+
+def _any_term_query_terms(match_query: str) -> list[str] | None:
+    """Return the words of a plain ``"a" OR "b"`` query, or ``None`` otherwise."""
+    if _ANY_TERM_QUERY_RE.fullmatch(match_query) is None:
+        return None
+    return _QUOTED_TERM_RE.findall(match_query)
+
+
+def _join_terms(terms: Iterable[str], operator: str) -> str:
+    return f" {operator} ".join(f'"{term}"' for term in terms)
+
+
+def _distinct(terms: Iterable[str]) -> set[str]:
+    return {term.lower() for term in terms}
+
+
+def _create_term_index(conn: sqlite3.Connection) -> bool:
+    """Expose the FTS index terms to this connection; ``False`` if unsupported."""
+    try:
+        conn.execute(_TERM_INDEX_SQL)
+    except sqlite3.Error:
+        return False
+    return True
+
+
 def _like_escape(value: str) -> str:
     return (
         value.replace(_LIKE_ESCAPE, _LIKE_ESCAPE * 2)
@@ -420,6 +496,7 @@ class Store:
         self._lock = threading.RLock()
         self._conn: sqlite3.Connection | None = None
         self._tx_depth = 0
+        self._has_term_index = False
 
         if self._read_only:
             self._open_read_only()
@@ -477,6 +554,7 @@ class Store:
 
             self._check_existing_schema_version(conn)
             conn.executescript(_SCHEMA_SQL)
+            self._has_term_index = _create_term_index(conn)
             needs_metadata = self._check_metadata(conn)
             _load_vector_extension(conn)
             if self._use_int8_sql:
@@ -507,6 +585,10 @@ class Store:
             check_same_thread=False,
         )
         try:
+            # The term view is a temp-schema object, so it has to exist before
+            # query_only forbids every write, temp ones included.
+            conn.execute("PRAGMA temp_store=MEMORY")
+            self._has_term_index = _create_term_index(conn)
             conn.execute("PRAGMA query_only=ON")
             conn.execute("PRAGMA busy_timeout=2000")
             self._validate_read_only_metadata(conn)
@@ -1161,6 +1243,11 @@ class Store:
         ``module``, ``week_range``) are applied before the SQL limit, so
         returned rows are the best matching hits rather than global hits
         filtered afterwards.
+
+        A query made only of quoted words joined by ``OR`` is answered in
+        tiers: chunks containing every content term come first, and any-term
+        matching is used only when those do not fill ``limit``.  Any other
+        MATCH expression runs exactly as written.
         """
         if limit <= 0 or not isinstance(match_query, str) or not match_query.strip():
             return []
@@ -1173,47 +1260,210 @@ class Store:
             alias="d",
             **self._path_options(),
         )
+        terms = _any_term_query_terms(match_query)
         with self._lock:
             conn = self._connection()
             try:
-                if clause:
-                    rows = conn.execute(
-                        f"""
-                        SELECT chunks_fts.rowid, bm25(chunks_fts) AS score
-                        FROM chunks_fts
-                        JOIN chunks AS c ON c.id = chunks_fts.rowid
-                        JOIN documents AS d ON d.id = c.doc_id
-                        WHERE chunks_fts MATCH ? AND {clause}
-                        ORDER BY score ASC, chunks_fts.rowid ASC
-                        LIMIT ?
-                        """,
-                        (match_query, *filter_params, int(limit)),
-                    ).fetchall()
-                else:
-                    rows = conn.execute(
-                        """
-                        SELECT rowid, bm25(chunks_fts) AS score
-                        FROM chunks_fts
-                        WHERE chunks_fts MATCH ?
-                        ORDER BY score ASC, rowid ASC
-                        LIMIT ?
-                        """,
-                        (match_query, int(limit)),
-                    ).fetchall()
+                if terms is None:
+                    return self._ranked_matches(
+                        conn, match_query, int(limit), clause, filter_params
+                    )
+                return self._tiered_matches(conn, terms, int(limit), clause, filter_params)
             except sqlite3.OperationalError as exc:
-                message = str(exc).lower()
-                query_error_markers = (
-                    "fts5",
-                    "syntax",
-                    "unterminated string",
-                    "no such column:",
-                    "unknown special query",
-                    "malformed match",
-                )
-                if any(marker in message for marker in query_error_markers):
+                if _is_match_syntax_error(exc):
                     return []
                 raise
+
+    @staticmethod
+    def _ranked_matches(
+        conn: sqlite3.Connection,
+        match_query: str,
+        limit: int,
+        clause: str,
+        filter_params: tuple[object, ...],
+        *,
+        ordered: bool = True,
+    ) -> list[tuple[int, float]]:
+        """Run one MATCH statement; ``ordered=False`` stops at the first rows."""
+        if clause:
+            order_by = "ORDER BY score ASC, chunks_fts.rowid ASC" if ordered else ""
+            rows = conn.execute(
+                f"""
+                SELECT chunks_fts.rowid, bm25(chunks_fts) AS score
+                FROM chunks_fts
+                JOIN chunks AS c ON c.id = chunks_fts.rowid
+                JOIN documents AS d ON d.id = c.doc_id
+                WHERE chunks_fts MATCH ? AND {clause}
+                {order_by}
+                LIMIT ?
+                """,
+                (match_query, *filter_params, limit),
+            ).fetchall()
+        else:
+            order_by = "ORDER BY score ASC, rowid ASC" if ordered else ""
+            rows = conn.execute(
+                f"""
+                SELECT rowid, bm25(chunks_fts) AS score
+                FROM chunks_fts
+                WHERE chunks_fts MATCH ?
+                {order_by}
+                LIMIT ?
+                """,
+                (match_query, limit),
+            ).fetchall()
         return [(int(row[0]), float(row[1])) for row in rows]
+
+    @staticmethod
+    def _zero_weight_terms(conn: sqlite3.Connection, terms: Iterable[str]) -> set[str]:
+        """Return the (lowercased) terms found in at least half of all chunks.
+
+        FTS5 clamps the BM25 inverse document frequency of such a term to
+        ``1e-6``, so it cannot change a ranking.  Counting stops at the
+        halfway mark, which costs far less than ranking the same posting list.
+        """
+        total = int(conn.execute("SELECT count(*) FROM chunks").fetchone()[0])
+        half = (total + 1) // 2
+        zero_weight: set[str] = set()
+        if half <= 0:
+            return zero_weight
+        for term in dict.fromkeys(terms):
+            key = term.lower()
+            if key in zero_weight:
+                continue
+            row = conn.execute(_MATCH_COUNT_SQL, (f'"{term}"', half)).fetchone()
+            if int(row[0]) >= half:
+                zero_weight.add(key)
+        return zero_weight
+
+    def _tiered_matches(
+        self,
+        conn: sqlite3.Connection,
+        terms: list[str],
+        limit: int,
+        clause: str,
+        filter_params: tuple[object, ...],
+    ) -> list[tuple[int, float]]:
+        """Answer an any-term query from the narrowest tier that fills ``limit``.
+
+        Each tier is ranked by BM25 and contains the one before it: chunks
+        with every content term, chunks with any content term, then the same
+        with function words added back.  Zero-weight terms are left out of
+        ranking because they only make it slower; chunks that match nothing
+        else are appended, unranked, when slots remain.
+        """
+
+        def ranked(group: list[str], operator: str) -> list[tuple[int, float]]:
+            return self._ranked_matches(
+                conn, _join_terms(group, operator), limit, clause, filter_params
+            )
+
+        content = [term for term in terms if term.lower() not in _FUNCTION_WORDS] or terms
+        zero_weight = self._zero_weight_terms(conn, content)
+        scored = [term for term in content if term.lower() not in zero_weight] or content
+        if len(_distinct(scored)) >= 2:
+            rows = ranked(scored, "AND")
+            if len(rows) >= limit:
+                return rows
+        rows = ranked(scored, "OR")
+        if len(rows) < limit and len(content) < len(terms):
+            zero_weight |= self._zero_weight_terms(
+                conn, (term for term in terms if term.lower() in _FUNCTION_WORDS)
+            )
+            wider = [term for term in terms if term.lower() not in zero_weight] or terms
+            if _distinct(wider) != _distinct(scored):
+                scored = wider
+                rows = ranked(scored, "OR")
+        if len(rows) >= limit:
+            return rows
+
+        scored_keys = _distinct(scored)
+        unscored = [term for term in dict.fromkeys(terms) if term.lower() not in scored_keys]
+        if not unscored:
+            return rows
+        found = {chunk_id for chunk_id, _ in rows}
+        extra = self._ranked_matches(
+            conn,
+            _join_terms(unscored, "OR"),
+            limit + len(found),
+            clause,
+            filter_params,
+            ordered=False,
+        )
+        filler = sorted(
+            (pair for pair in extra if pair[0] not in found),
+            key=lambda pair: (pair[1], pair[0]),
+        )
+        return (rows + filler)[:limit]
+
+    def first_matches(self, match_query: str, limit: int) -> list[int]:
+        """Return the ids of the first ``limit`` chunks matching ``match_query``.
+
+        Rows come back in index order without ranking, so the cost is bounded
+        by ``limit`` instead of by the size of the posting lists.  That makes
+        this the cheap way to ask whether, and roughly how often, a term
+        occurs.  A malformed expression matches nothing.
+        """
+        if limit <= 0 or not isinstance(match_query, str) or not match_query.strip():
+            return []
+        with self._lock:
+            conn = self._connection()
+            try:
+                rows = conn.execute(
+                    "SELECT rowid FROM chunks_fts WHERE chunks_fts MATCH ? LIMIT ?",
+                    (match_query, int(limit)),
+                ).fetchall()
+            except sqlite3.OperationalError as exc:
+                if _is_match_syntax_error(exc):
+                    return []
+                raise
+        return [int(row[0]) for row in rows]
+
+    def index_terms(
+        self,
+        prefix: str,
+        limit: int,
+        *,
+        skip_prefix: str | None = None,
+    ) -> list[tuple[str, int]]:
+        """Return up to ``limit`` distinct index terms that start with ``prefix``.
+
+        Terms come back in index order as ``(term, chunk_id)``, the chunk
+        being one that contains the term.  They are tokenizer output
+        (case-folded and stemmed), not the words as written.  Terms starting
+        with ``skip_prefix`` are stepped over.  The cost is bounded by
+        ``limit`` index seeks, whatever the size of the posting lists.
+        """
+        if limit <= 0 or not isinstance(prefix, str) or not prefix:
+            return []
+        terms: list[tuple[str, int]] = []
+        lower_bound = prefix
+        with self._lock:
+            conn = self._connection()
+            if not self._has_term_index:
+                return terms
+            while len(terms) < limit:
+                rows = conn.execute(_NEXT_TERMS_SQL, (lower_bound, _TERM_BATCH)).fetchall()
+                previous = None
+                for row in rows:
+                    term = str(row[0])
+                    if not term.startswith(prefix):
+                        return terms
+                    if term == previous:
+                        continue
+                    if skip_prefix and term.startswith(skip_prefix):
+                        break
+                    previous = term
+                    terms.append((term, int(row[1])))
+                    if len(terms) >= limit:
+                        return terms
+                else:
+                    if len(rows) < _TERM_BATCH or previous is None:
+                        return terms
+                    lower_bound = previous + _AFTER_TERM
+                    continue
+                lower_bound = skip_prefix + _AFTER_PREFIX
+                skip_prefix = None
+        return terms
 
     def _vector_scalar_search(
         self,

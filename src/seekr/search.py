@@ -5,6 +5,10 @@ a safe FTS5 MATCH expression, :func:`rrf` fuses ranked id lists, and
 :class:`Searcher` owns the read snapshot used for retrieval and row fetching.
 Embedding happens before the snapshot is opened and reranking happens after it
 is released, so neither model can block a concurrent writer.
+
+When keyword retrieval matches nothing, the searcher looks the unknown words up
+in the index vocabulary and reports close spellings through
+:class:`SearchOutcome`; an unambiguous one-edit correction is searched instead.
 """
 
 from __future__ import annotations
@@ -12,7 +16,9 @@ from __future__ import annotations
 import logging
 import re
 import time
+import unicodedata
 from contextlib import nullcontext
+from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Literal
 
 from .filters import normalise_kind, resolve_module
@@ -38,6 +44,40 @@ _CANDIDATES_PER_K = 5
 # One candidate request per retriever.  Path scoping happens inside the
 # retrievers before this limit is applied, so no global-depth growth is needed.
 _RERANK_CANDIDATES = 30
+
+# Spelling suggestions.  Short words have too many one-edit neighbours to be
+# worth guessing at, and only long words are allowed a second edit.
+_TYPO_MIN_LENGTH = 4
+_TYPO_AUTO_MIN_LENGTH = 5
+_TYPO_TWO_EDIT_LENGTH = 8
+_TYPO_MIN_SHARED_PREFIX = 2
+_TYPO_MIN_STEM_LENGTH = 3
+# Hard bounds on the work done for one query: unknown words looked at, index
+# terms read, and per word the stems whose chunks are read, chunks read per
+# stem and spellings verified.
+_TYPO_MAX_WORDS = 3
+_TYPO_SCAN_LIMIT = 48
+_TYPO_SAMPLED_STEMS = 3
+_TYPO_STEM_SAMPLES = 4
+_TYPO_MAX_CANDIDATES = 12
+# A spelling is weighed by how many chunks match it, counted up to this many.
+# Spellings whose first matches coincide are forms of one word.
+_TYPO_FREQUENCY_PROBE = 16
+_MAX_SUGGESTIONS = 3
+
+
+@dataclass(frozen=True)
+class SearchOutcome:
+    """Hits plus the query-level details that belong to no single hit.
+
+    ``did_you_mean`` lists alternative spellings of the query, best first; it
+    is only filled when keyword retrieval matched nothing.  ``corrected_query``
+    is the spelling whose keyword matches were used instead, if any.
+    """
+
+    hits: list[Hit]
+    did_you_mean: tuple[str, ...] = ()
+    corrected_query: str | None = None
 
 
 def fts_query(raw: str) -> str:
@@ -220,10 +260,221 @@ def _vector_search(
     return list(store.vector_search(query_vector, limit, **kwargs))
 
 
+def _fold(word: str) -> str:
+    """Lower-case *word* and drop diacritics, as the index tokenizer does."""
+    decomposed = unicodedata.normalize("NFD", word.lower())
+    return "".join(char for char in decomposed if not unicodedata.combining(char))
+
+
+def _prefix_distances(left: str, right: str, limit: int) -> dict[int, int]:
+    """Map ``cut`` to the edit distance between *left* and ``right[:cut]``.
+
+    Only distances up to ``limit`` are reported.  An edit is an insertion, a
+    deletion, a substitution or a swap of two neighbouring characters.
+    """
+    shared = 0
+    for left_char, right_char in zip(left, right):
+        if left_char != right_char:
+            break
+        shared += 1
+    left = left[shared:]
+    right = right[shared : shared + len(left) + limit]
+
+    before_previous: list[int] = []
+    previous = list(range(len(right) + 1))
+    for row, left_char in enumerate(left, start=1):
+        current = [row]
+        for column, right_char in enumerate(right, start=1):
+            cost = min(
+                previous[column] + 1,
+                current[column - 1] + 1,
+                previous[column - 1] + (left_char != right_char),
+            )
+            if (
+                row > 1
+                and column > 1
+                and left_char == right[column - 2]
+                and left[row - 2] == right_char
+            ):
+                cost = min(cost, before_previous[column - 2] + 1)
+            current.append(cost)
+        if min(current) > limit:
+            return {}
+        before_previous, previous = previous, current
+    return {
+        shared + column: edits for column, edits in enumerate(previous) if edits <= limit
+    }
+
+
+def _edit_distance(left: str, right: str, limit: int) -> int:
+    """Return the edit distance between two words, or ``limit + 1`` beyond it."""
+    if abs(len(left) - len(right)) > limit:
+        return limit + 1
+    return _prefix_distances(left, right, limit).get(len(right), limit + 1)
+
+
+def _similar_stems(
+    store: Store, word: str, max_edits: int, scan_limit: int
+) -> tuple[list[tuple[str, int, int, list[int]]], int]:
+    """Find index terms that *word* may be a misspelling of.
+
+    Index terms are stems, so each one is compared with the leading part of
+    *word* it would replace; one extra edit is tolerated there because
+    stemming can rewrite the end of a word.  The scan walks outwards from the
+    terms sharing the longest prefix with *word* and stops after
+    ``scan_limit`` terms.  Returns ``(stem, chunk_id, edits, cuts)`` entries,
+    longest and closest first, where ``cuts`` are the lengths of the leading
+    parts of *word* that are ``edits`` away from the stem, and the number of
+    terms charged against the limit.
+    """
+    found: list[tuple[int, int, str, int, list[int]]] = []
+    used = 0
+    for shared in range(len(word), _TYPO_MIN_SHARED_PREFIX - 1, -1):
+        if used >= scan_limit:
+            break
+        narrower = word[: shared + 1] if shared < len(word) else None
+        terms = store.index_terms(word[:shared], scan_limit - used, skip_prefix=narrower)
+        used += len(terms) + 1
+        for stem, chunk_id in terms:
+            if len(stem) < _TYPO_MIN_STEM_LENGTH:
+                continue
+            distances = _prefix_distances(stem, word, max_edits + 1)
+            if distances:
+                edits = min(distances.values())
+                cuts = [cut for cut, distance in distances.items() if distance == edits]
+                found.append((edits - len(stem), edits, stem, chunk_id, cuts))
+    found.sort()
+    return [(stem, chunk_id, edits, cuts) for _, edits, stem, chunk_id, cuts in found], used
+
+
+def _word_suggestions(
+    store: Store, word: str, scan_limit: int
+) -> tuple[list[tuple[str, int, bool]], int]:
+    """Return ``(spelling, edits, attested)`` corrections of *word*, best first.
+
+    Every spelling returned matches at least one indexed chunk.  ``attested``
+    tells whether it was seen written that way; the others only share a stem
+    with indexed words.  Among equally close spellings, attested ones and
+    those matching more chunks come first.  Spellings that match the same
+    chunks (inflections of one word) are reported once.
+    """
+    max_edits = 2 if len(word) >= _TYPO_TWO_EDIT_LENGTH else 1
+    stems, used = _similar_stems(store, word, max_edits, scan_limit)
+
+    # spelling -> (edits, -evidence): longer stems and words explain more.
+    candidates: dict[str, tuple[int, int]] = {}
+
+    def offer(spelling: str, edits: int, evidence: int) -> None:
+        rank = (edits, -evidence)
+        if rank < candidates.get(spelling, (max_edits + 1, 0)):
+            candidates[spelling] = rank
+
+    # A misspelt stem with the typed ending put back is the intended word.
+    for stem, _, edits, cuts in stems:
+        if 0 < edits <= max_edits:
+            for cut in cuts:
+                offer(stem + word[cut:], edits, len(stem))
+    # That cannot repair a typo in the ending, and stems are not always
+    # prefixes of the written word ("theori" for "theory"), so the words of a
+    # few chunks holding the likeliest stems are compared as well.
+    intact = [entry for entry in stems if entry[2] == 0][:1]
+    altered = [entry for entry in stems if entry[2] > 0]
+    sampled = intact + altered[: _TYPO_SAMPLED_STEMS - len(intact)]
+    sample_ids = {chunk_id for _, chunk_id, _, _ in sampled}
+    for stem, _, _, _ in sampled:
+        sample_ids.update(store.first_matches(f'"{stem}"', _TYPO_STEM_SAMPLES))
+    written: set[str] = set()
+    lead = word[:_TYPO_MIN_SHARED_PREFIX]
+    for chunk in store.fetch_chunks(sorted(sample_ids)).values():
+        for token in set(_TOKEN_RE.findall(chunk.text.lower())) - written:
+            written.add(token)
+            if not token.isalpha() or abs(len(token) - len(word)) > max_edits:
+                continue
+            folded = _fold(token)
+            if folded.startswith(lead):
+                edits = _edit_distance(folded, word, max_edits)
+                if 0 < edits <= max_edits:
+                    offer(token, edits, len(token))
+
+    families: dict[tuple[int, ...], tuple[int, bool, int, str]] = {}
+    ordered = sorted(candidates, key=lambda spelling: (candidates[spelling], spelling))
+    for spelling in ordered[:_TYPO_MAX_CANDIDATES]:
+        matches = tuple(store.first_matches(f'"{spelling}"', _TYPO_FREQUENCY_PROBE))
+        if matches and matches not in families:
+            families[matches] = (
+                candidates[spelling][0],
+                spelling not in written,
+                -len(matches),
+                spelling,
+            )
+    ranked = sorted(families.values())
+    return [(spelling, edits, not unseen) for edits, unseen, _, spelling in ranked], used
+
+
+def _spelling_suggestions(store: Store, query: str) -> tuple[tuple[str, ...], str | None]:
+    """Suggest respellings of a query whose keyword search matched nothing.
+
+    Returns ``(did_you_mean, correction)``.  ``correction`` is the first
+    suggestion when it is safe to search without asking: every replaced word
+    has exactly one spelling a single edit away, and that spelling was read
+    from indexed text rather than inferred from a stem.
+    """
+    if not callable(getattr(store, "index_terms", None)) or not callable(
+        getattr(store, "first_matches", None)
+    ):
+        return (), None
+
+    replaced: list[tuple[re.Match[str], list[tuple[str, int, bool]]]] = []
+    unknown = 0
+    used = 0
+    for match in _TOKEN_RE.finditer(query):
+        word = _fold(match.group())
+        if len(word) < _TYPO_MIN_LENGTH or not word.isalpha():
+            continue
+        if store.first_matches(f'"{match.group()}"', 1):
+            continue
+        unknown += 1
+        if unknown > _TYPO_MAX_WORDS or used >= _TYPO_SCAN_LIMIT:
+            break
+        options, scanned = _word_suggestions(store, word, _TYPO_SCAN_LIMIT - used)
+        used += scanned
+        if options:
+            replaced.append((match, options))
+    if not replaced:
+        return (), None
+
+    def respell(choices: list[str]) -> str:
+        parts: list[str] = []
+        position = 0
+        for (match, _), choice in zip(replaced, choices):
+            parts.append(query[position : match.start()])
+            parts.append(choice)
+            position = match.end()
+        parts.append(query[position:])
+        return "".join(parts)
+
+    def unambiguous(word: str, options: list[tuple[str, int, bool]]) -> bool:
+        _, edits, attested = options[0]
+        rivals = [option for option in options[1:] if option[1] == edits]
+        return (
+            attested
+            and edits == 1
+            and not rivals
+            and len(word) >= _TYPO_AUTO_MIN_LENGTH
+        )
+
+    best = respell([options[0][0] for _, options in replaced])
+    suggestions = [best]
+    if len(replaced) == 1:
+        suggestions = [respell([spelling]) for spelling, _, _ in replaced[0][1]]
+    safe = all(unambiguous(match.group(), options) for match, options in replaced)
+    return tuple(suggestions[:_MAX_SUGGESTIONS]), best if safe else None
+
+
 def _ranked_candidates(
     store: Store,
     mode: SearchMode,
-    match_query: str,
+    keyword_pairs: list[tuple[int, float]],
     query_vector: np.ndarray | None,
     limit: int,
     path_prefix: str | None,
@@ -239,18 +490,13 @@ def _ranked_candidates(
 ]:
     """Return candidates plus per-retriever rank/score metadata.
 
-    Document filters (``path_prefix``, ``kind``, ``since_mtime_ns``,
-    ``module``, ``week_range``) are forwarded to both store retrievers, which
+    ``keyword_pairs`` is the keyword retriever's answer (empty in vector
+    mode).  Document filters (``path_prefix``, ``kind``, ``since_mtime_ns``,
+    ``module``, ``week_range``) are forwarded to the store retrievers, which
     apply them before their limit.  The Searcher therefore never re-scopes or
     grows a global candidate window.
     """
-    keyword_pairs: list[tuple[int, float]] = []
     vector_pairs: list[tuple[int, float]] = []
-
-    if mode in ("keyword", "hybrid") and match_query:
-        keyword_pairs = _keyword_search(
-            store, match_query, limit, path_prefix, kind, since_mtime_ns, module, week_range
-        )
 
     if mode in ("vector", "hybrid"):
         assert query_vector is not None
@@ -456,6 +702,44 @@ class Searcher:
         week_range: tuple[int, int] | None = None,
     ) -> list[Hit]:
         """Pure retrieval entry point shared by the CLI and future ``pick``."""
+        return self.search_with_metadata(
+            query,
+            k=k,
+            mode=mode,
+            per_file=per_file,
+            rerank=rerank,
+            path_prefix=path_prefix,
+            explain=explain,
+            kind=kind,
+            since_mtime_ns=since_mtime_ns,
+            module=module,
+            week_range=week_range,
+        ).hits
+
+    def search_with_metadata(
+        self,
+        query: str,
+        k: int = 10,
+        mode: SearchMode = "hybrid",
+        per_file: int = 2,
+        rerank: bool = False,
+        path_prefix: str | None = None,
+        *,
+        explain: bool = False,
+        kind: str | None = None,
+        since_mtime_ns: int | None = None,
+        module: str | None = None,
+        week_range: tuple[int, int] | None = None,
+        correct_typos: bool = True,
+    ) -> SearchOutcome:
+        """Run :meth:`get_hits` and also report spelling suggestions.
+
+        Suggestions are looked up only when keyword retrieval matched nothing
+        on a non-empty index.  With ``correct_typos`` (the default) a
+        correction is searched in place of the typed words when it is the
+        only spelling one edit away and it occurs in indexed text; the query
+        vector is never recomputed for it.
+        """
         if mode not in SEARCH_MODES:
             raise ValueError(
                 f"unknown search mode {mode!r}; "
@@ -483,7 +767,7 @@ class Searcher:
                 hits=0,
                 elapsed_ms=0.0,
             )
-            return []
+            return SearchOutcome(hits=[])
         if not isinstance(query, str) or not query.strip():
             log_event(
                 _LOGGER,
@@ -496,7 +780,7 @@ class Searcher:
                 hits=0,
                 elapsed_ms=round((time.monotonic() - started) * 1000.0, 2),
             )
-            return []
+            return SearchOutcome(hits=[])
         if not _store_has_chunks(self.store):
             log_event(
                 _LOGGER,
@@ -509,7 +793,7 @@ class Searcher:
                 hits=0,
                 elapsed_ms=round((time.monotonic() - started) * 1000.0, 2),
             )
-            return []
+            return SearchOutcome(hits=[])
 
         prefix = _normalise_path_prefix(path_prefix)
 
@@ -532,15 +816,29 @@ class Searcher:
                 hits=0,
                 elapsed_ms=round((time.monotonic() - started) * 1000.0, 2),
             )
-            return []
+            return SearchOutcome(hits=[])
 
         limit = max(_MIN_CANDIDATES, _CANDIDATES_PER_K * k)
+        filters = (prefix, kind_val, since_mtime_ns, module_val, week_range_val)
+        did_you_mean: tuple[str, ...] = ()
+        corrected_query: str | None = None
 
         with _snapshot(self.store):
+            keyword_pairs: list[tuple[int, float]] = []
+            if match_query:
+                keyword_pairs = _keyword_search(self.store, match_query, limit, *filters)
+                if not keyword_pairs:
+                    did_you_mean, correction = _spelling_suggestions(self.store, query)
+                    if correct_typos and correction is not None:
+                        keyword_pairs = _keyword_search(
+                            self.store, fts_query(correction), limit, *filters
+                        )
+                        if keyword_pairs:
+                            corrected_query = correction
             candidates, keyword_info, vector_info, rrf_scores = _ranked_candidates(
                 self.store,
                 mode,
-                match_query,
+                keyword_pairs,
                 query_vector,
                 limit,
                 prefix,
@@ -559,17 +857,19 @@ class Searcher:
             if chunk_id in chunks
         ]
 
+        # Snippets and reranking follow the words that were actually matched.
+        shown_query = corrected_query or query
         rerank_info: dict[int, tuple[int, float]] | None = None
         if rerank:
             assert self.reranker is not None
             selected, rerank_info = _rerank_candidates(
-                self.reranker, query, selected, chunks
+                self.reranker, shown_query, selected, chunks
             )
 
         hits = _build_hits(
             selected,
             chunks,
-            query,
+            shown_query,
             per_file,
             k,
             explain=explain,
@@ -589,7 +889,9 @@ class Searcher:
             hits=len(hits),
             elapsed_ms=round((time.monotonic() - started) * 1000.0, 2),
         )
-        return hits
+        return SearchOutcome(
+            hits=hits, did_you_mean=did_you_mean, corrected_query=corrected_query
+        )
 
     def similar(
         self,
@@ -686,6 +988,7 @@ class Searcher:
 __all__ = [
     "SEARCH_MODES",
     "SearchMode",
+    "SearchOutcome",
     "Searcher",
     "fts_query",
     "rrf",
