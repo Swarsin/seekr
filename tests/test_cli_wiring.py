@@ -872,8 +872,22 @@ class MaterialWireWindowTests(unittest.TestCase):
             self.wire_requests.append(request["k"])
             return list(ranked[: request["k"]])
 
-        local = mock.MagicMock()
-        local.similar.side_effect = lambda vectors, k, **kwargs: list(ranked[:k])
+        local_requests: list[int] = []
+
+        class LocalSearcher:
+            """Stands in for the searcher over the local index."""
+
+            def __init__(self, store: Any, embedder: Any) -> None:
+                del store, embedder
+
+            def similar(
+                self, vectors: list[Any], k: int, path_filter: Any = None, **kwargs: Any
+            ) -> list[Any]:
+                local_requests.append(k)
+                return [
+                    hit for hit in ranked if path_filter is None or path_filter(hit.path)
+                ][:k]
+
         with (
             mock.patch("seekr.cli_search.load_config", return_value=self.cfg),
             mock.patch("seekr.cli_search._service_hits", side_effect=service),
@@ -884,7 +898,7 @@ class MaterialWireWindowTests(unittest.TestCase):
             ),
             mock.patch("seekr.cli_search.Store"),
             mock.patch("seekr.cli_search._vectors_for_target", return_value=["vector"]),
-            mock.patch("seekr.cli_search.Searcher", return_value=local),
+            mock.patch("seekr.cli_search.Searcher", LocalSearcher),
         ):
             hits = get_similar_hits(
                 str(self.root / "notes" / "a.md"), k=1, material="past paper"
@@ -892,7 +906,7 @@ class MaterialWireWindowTests(unittest.TestCase):
 
         self.assertEqual([Path(hit.path) for hit in hits], [self.paper])
         self.assertEqual(self.wire_requests, [self.k_max])
-        self.assertGreater(local.similar.call_args.kwargs["k"], 80)
+        self.assertEqual(local_requests, [1])
 
 
 @unittest.skipUnless(_HAS_TYPER, "typer is not installed")
@@ -1153,6 +1167,12 @@ def _index_course(base: Path, root: Path) -> Path:
     finally:
         store.close()
     config = base / "config.toml"
+    _write_config(config, root, db_path)
+    return config
+
+
+def _write_config(config: Path, root: Path, db_path: Path) -> None:
+    """Write a config file that names ``root`` as the only root of ``db_path``."""
     config.write_text(
         "\n".join(
             [
@@ -1164,17 +1184,20 @@ def _index_course(base: Path, root: Path) -> Path:
         + "\n",
         encoding="utf-8",
     )
-    return config
 
 
 @contextmanager
-def _offline_index(config: Path) -> Iterator[None]:
-    """Answer from the local index of ``config``: no service, daemon or model."""
+def _offline_index(config: Path, reranker: Any = None) -> Iterator[None]:
+    """Answer from the local index of ``config``: no service, daemon or model.
+
+    ``reranker`` stands in for the cross-encoder of a ``rerank`` search.
+    """
     from seekr.embed import FakeEmbedder
 
     with (
         mock.patch.dict(os.environ, {"SEEKR_CONFIG": str(config)}),
         mock.patch("seekr.cli_search.build_embedder", return_value=FakeEmbedder(dim=8)),
+        mock.patch("seekr.cli_search._build_reranker", return_value=reranker),
         mock.patch("seekr.cli_search._service_hits", return_value=None),
         mock.patch("seekr.cli_search.try_daemon_search", return_value=None),
     ):
@@ -1264,11 +1287,11 @@ class CliMaterialRealIndexTests(unittest.TestCase):
         self.enterContext(_offline_index(_index_course(base, root)))
         return lectures, paper
 
-    def _crowded_course(self) -> tuple[list[Path], Path]:
+    def _crowded_course(self, reranker: Any = None) -> tuple[list[Path], Path]:
         base = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
         root = base / "course"
         lectures, paper = _write_crowded_course(root)
-        self.enterContext(_offline_index(_index_course(base, root)))
+        self.enterContext(_offline_index(_index_course(base, root), reranker))
         return lectures, paper
 
     def _unfiltered_rank(self, path: Path, mode: str) -> int:
@@ -1362,6 +1385,51 @@ class CliMaterialRealIndexTests(unittest.TestCase):
 
                 self.assertEqual([hit["path"] for hit in parsed], [str(paper)])
                 self.assertEqual(parsed[0]["material_type"], "past_paper")
+
+
+    def test_rerank_returns_the_past_paper_below_the_large_lectures(self) -> None:
+        from seekr.rerank import FakeReranker
+
+        # The reranker would put the past paper first, if it were ever shown
+        # it: more than its thirty candidates of lecture chunks rank above.
+        reranker = FakeReranker({"filler": 9.0})
+        _, paper = self._crowded_course(reranker)
+        for mode in ("hybrid", "keyword", "vector"):
+            with self.subTest(mode=mode):
+                reranker.calls.clear()
+
+                result = _invoke_search(
+                    self,
+                    "--material",
+                    "past-paper",
+                    "-k",
+                    "1",
+                    "--rerank",
+                    "--mode",
+                    mode,
+                    "--json",
+                )
+                parsed = json.loads(result.stdout)
+
+                self.assertEqual([hit["path"] for hit in parsed], [str(paper)])
+                self.assertEqual(parsed[0]["material_type"], "past_paper")
+                self.assertEqual(len(reranker.calls), 1)
+                passages = reranker.calls[0][1]
+                self.assertTrue(passages)
+                self.assertTrue(all("filler" in passage for passage in passages), passages)
+
+    def test_rerank_text_output_shows_the_past_paper(self) -> None:
+        from seekr.rerank import FakeReranker
+
+        lectures, paper = self._crowded_course(FakeReranker({"filler": 9.0}))
+
+        result = _invoke_search(self, "--material", "past-paper", "-k", "1", "--rerank")
+        output = strip_ansi(result.output)
+
+        self.assertIn(str(paper), output)
+        self.assertIn("  material: past paper", output.splitlines())
+        for lecture in lectures:
+            self.assertNotIn(str(lecture), output)
 
 
 @unittest.skipUnless(_HAS_REAL_INDEX and _HAS_TYPER, _REAL_INDEX_REASON)
@@ -1530,17 +1598,45 @@ class McpMaterialCrowdedIndexTests(unittest.TestCase):
 
     def setUp(self) -> None:
         from seekr.mcp_server import McpServer
+        from seekr.rerank import FakeReranker
 
         base = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
         root = base / "course"
         self.lectures, self.paper = _write_crowded_course(root)
-        self.enterContext(_offline_index(_index_course(base, root)))
+        # The reranker would put the past paper first, if it were shown it.
+        self.reranker = FakeReranker({"filler": 9.0})
+        self.enterContext(_offline_index(_index_course(base, root), self.reranker))
         self.server = McpServer()
 
     def _hits(self, tool: str, arguments: dict[str, Any]) -> list[dict[str, Any]]:
         response = _mcp_tool_call(self.server, tool, arguments)
         self.assertFalse(response["result"]["isError"], response)
         return json.loads(response["result"]["content"][0]["text"])
+
+    def test_search_with_rerank_returns_the_past_paper_below_the_large_lectures(self) -> None:
+        for mode in ("hybrid", "keyword", "vector"):
+            with self.subTest(mode=mode):
+                self.reranker.calls.clear()
+
+                hits = self._hits(
+                    "search",
+                    {
+                        "query": _QUERY,
+                        "material": "past-paper",
+                        "k": 1,
+                        "rerank": True,
+                        "mode": mode,
+                    },
+                )
+
+                self.assertEqual(
+                    [(hit["path"], hit["material_type"]) for hit in hits],
+                    [(str(self.paper), "past_paper")],
+                )
+                self.assertEqual(len(self.reranker.calls), 1)
+                passages = self.reranker.calls[0][1]
+                self.assertTrue(passages)
+                self.assertTrue(all("filler" in passage for passage in passages), passages)
 
     def test_search_returns_the_past_paper_below_the_large_lectures(self) -> None:
         hits = self._hits("search", {"query": _QUERY, "material": "past-paper", "k": 1})
@@ -1561,4 +1657,284 @@ class McpMaterialCrowdedIndexTests(unittest.TestCase):
         self.assertEqual(
             [(hit["path"], hit["material_type"]) for hit in hits],
             [(str(self.paper), "past_paper")],
+        )
+
+
+@unittest.skipUnless(_HAS_REAL_INDEX, _REAL_INDEX_REASON)
+class SearcherPathFilterTests(unittest.TestCase):
+    """``Searcher`` path filters over a real index crowded by three large files."""
+
+    _MODES = ("hybrid", "keyword", "vector")
+
+    def setUp(self) -> None:
+        from seekr.embed import FakeEmbedder
+        from seekr.rerank import FakeReranker
+        from seekr.search import Searcher
+        from seekr.store import Store
+
+        base = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        root = base / "course"
+        self.lectures, self.paper = _write_crowded_course(root)
+        _index_course(base, root)
+        self.store = Store(base / "index.db", "fake", 8, vector_quant="int8")
+        self.addCleanup(self.store.close)
+        self.chunk_count = self.store.stats()["chunks"]
+        # The reranker would put the past paper first, if it were shown it.
+        self.reranker = FakeReranker({"filler": 9.0})
+        self.searcher = Searcher(self.store, FakeEmbedder(dim=8), self.reranker)
+
+    def _is_paper(self, path: str) -> bool:
+        return path == str(self.paper)
+
+    def _is_lecture(self, path: str) -> bool:
+        return path != str(self.paper)
+
+    @contextmanager
+    def _index_requests(self) -> Iterator[dict[str, list[int]]]:
+        """Record the candidate limit of every keyword and vector retrieval."""
+        limits: dict[str, list[int]] = {"keyword": [], "vector": []}
+        keyword_search = self.store.keyword_search
+        vector_search = self.store.vector_search
+
+        def keyword(match_query: str, limit: int, **kwargs: Any) -> Any:
+            limits["keyword"].append(limit)
+            return keyword_search(match_query, limit, **kwargs)
+
+        def vector(vec: Any, limit: int, **kwargs: Any) -> Any:
+            limits["vector"].append(limit)
+            return vector_search(vec, limit, **kwargs)
+
+        with (
+            mock.patch.object(self.store, "keyword_search", keyword),
+            mock.patch.object(self.store, "vector_search", vector),
+        ):
+            yield limits
+
+    def test_filter_reaches_a_file_below_the_first_candidates(self) -> None:
+        for mode in self._MODES:
+            with self.subTest(mode=mode):
+                unfiltered = self.searcher.get_hits(_QUERY, k=16, mode=mode)
+                self.assertLess(len(unfiltered), 16)
+                self.assertNotIn(str(self.paper), [hit.path for hit in unfiltered])
+
+                hits = self.searcher.get_hits(
+                    _QUERY, k=1, mode=mode, path_filter=self._is_paper
+                )
+
+                self.assertEqual([hit.path for hit in hits], [str(self.paper)])
+
+    def test_every_search_entry_point_takes_the_filter(self) -> None:
+        expected = [str(self.paper)]
+
+        searched = self.searcher.search(_QUERY, k=1, path_filter=self._is_paper)
+        outcome = self.searcher.search_with_metadata(
+            _QUERY, k=1, path_filter=self._is_paper
+        )
+
+        self.assertEqual([hit.path for hit in searched], expected)
+        self.assertEqual([hit.path for hit in outcome.hits], expected)
+
+    def test_filter_applies_before_the_rerank_cap(self) -> None:
+        for mode in self._MODES:
+            with self.subTest(mode=mode):
+                self.reranker.calls.clear()
+                unfiltered = self.searcher.get_hits(_QUERY, k=1, mode=mode, rerank=True)
+                # Without a filter the past paper never reaches the reranker.
+                self.assertNotEqual([hit.path for hit in unfiltered], [str(self.paper)])
+
+                self.reranker.calls.clear()
+                hits = self.searcher.get_hits(
+                    _QUERY, k=1, mode=mode, rerank=True, path_filter=self._is_paper
+                )
+
+                self.assertEqual([hit.path for hit in hits], [str(self.paper)])
+                self.assertEqual(len(self.reranker.calls), 1)
+                passages = self.reranker.calls[0][1]
+                self.assertEqual(len(passages), 1)
+                self.assertIn("filler", passages[0])
+
+    def test_rerank_reads_only_accepted_candidates_up_to_its_cap(self) -> None:
+        hits = self.searcher.get_hits(
+            _QUERY, k=4, rerank=True, path_filter=self._is_lecture
+        )
+
+        self.assertEqual(len(hits), 4)
+        self.assertEqual(len(self.reranker.calls), 1)
+        passages = self.reranker.calls[0][1]
+        self.assertEqual(len(passages), 30)
+        self.assertFalse(any("filler" in passage for passage in passages))
+
+    def test_filter_met_by_the_first_candidates_asks_the_index_once(self) -> None:
+        for mode in self._MODES:
+            with self.subTest(mode=mode), self._index_requests() as limits:
+                hits = self.searcher.get_hits(
+                    _QUERY, k=3, mode=mode, path_filter=self._is_lecture
+                )
+
+                self.assertEqual(len(hits), 3)
+                self.assertLessEqual(len(limits["keyword"]), 1)
+                self.assertLessEqual(len(limits["vector"]), 1)
+
+    def test_filter_accepting_nothing_stops_once_the_index_is_exhausted(self) -> None:
+        for mode in self._MODES:
+            with self.subTest(mode=mode), self._index_requests() as limits:
+                hits = self.searcher.get_hits(
+                    _QUERY, k=1, mode=mode, path_filter=lambda path: False
+                )
+
+                self.assertEqual(hits, [])
+                for asked in (limits["keyword"], limits["vector"]):
+                    if not asked:
+                        continue
+                    self.assertEqual(asked, sorted(set(asked)))
+                    self.assertGreater(asked[-1], self.chunk_count)
+                    self.assertTrue(
+                        all(limit <= self.chunk_count for limit in asked[:-1]), asked
+                    )
+
+    def test_filter_keeps_the_per_file_cap(self) -> None:
+        hits = self.searcher.get_hits(
+            _QUERY, k=10, per_file=2, path_filter=self._is_lecture
+        )
+
+        paths = [hit.path for hit in hits]
+        self.assertEqual(sorted(set(paths)), sorted(str(path) for path in self.lectures))
+        self.assertEqual(len(paths), 6)
+
+    def test_without_a_filter_the_candidates_are_never_deepened(self) -> None:
+        for mode in self._MODES:
+            with self.subTest(mode=mode), self._index_requests() as limits:
+                hits = self.searcher.get_hits(_QUERY, k=16, mode=mode)
+
+                self.assertLess(len(hits), 16)
+                self.assertLessEqual(len(limits["keyword"]), 1)
+                self.assertLessEqual(len(limits["vector"]), 1)
+
+    def test_similar_filter_reaches_a_file_below_the_first_candidates(self) -> None:
+        target = str(self.lectures[0])
+        vectors = self.store.get_document_vectors(target)
+        unfiltered = self.searcher.similar(vectors, k=16, exclude_path=target)
+        self.assertLess(len(unfiltered), 16)
+        self.assertNotIn(str(self.paper), [hit.path for hit in unfiltered])
+
+        hits = self.searcher.similar(
+            vectors, k=1, exclude_path=target, path_filter=self._is_paper
+        )
+        nothing = self.searcher.similar(
+            vectors, k=1, exclude_path=target, path_filter=lambda path: False
+        )
+
+        self.assertEqual([hit.path for hit in hits], [str(self.paper)])
+        self.assertEqual(nothing, [])
+
+
+@unittest.skipUnless(_HAS_REAL_INDEX and _HAS_TYPER, _REAL_INDEX_REASON)
+class MaterialRootsSnapshotTests(unittest.TestCase):
+    """Hits are rendered under the roots their query ran with, whatever the config says later."""
+
+    def setUp(self) -> None:
+        self.base = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        self.root = self.base / "course"
+        # A past paper by its folder; its file name alone says lecture.
+        self.paper = self.root / "exams" / "lecture_recap.md"
+        self.lecture = self.root / "slides" / "topic.md"
+        for path in (self.paper, self.lecture):
+            path.parent.mkdir(parents=True)
+            path.write_text(f"{_QUERY} {path.stem}\n", encoding="utf-8")
+        self.config = _index_course(self.base, self.root)
+        self.enterContext(_offline_index(self.config))
+
+    def _then_replace_config(self, query: Any) -> Any:
+        """Wrap ``query`` so the config names another root once its hits are back.
+
+        Under the new root the past paper is a top-level file, which read
+        again would make it a lecture.
+        """
+
+        def wrapped(*args: Any, **kwargs: Any) -> Any:
+            hits = query(*args, **kwargs)
+            _write_config(self.config, self.root / "exams", self.base / "index.db")
+            return hits
+
+        return wrapped
+
+    def _restore_config(self) -> None:
+        _write_config(self.config, self.root, self.base / "index.db")
+
+    def test_cli_renders_under_the_roots_of_the_query(self) -> None:
+        from seekr import cli_search
+
+        replacing = self._then_replace_config(cli_search.get_hits)
+        with mock.patch("seekr.cli_search.get_hits", replacing):
+            text = strip_ansi(_invoke_search(self, "--material", "past-paper").output)
+            self._restore_config()
+            parsed = json.loads(
+                _invoke_search(self, "--material", "past-paper", "--json").stdout
+            )
+
+        lines = text.splitlines()
+        hit_line = next(index for index, line in enumerate(lines) if str(self.paper) in line)
+        self.assertEqual(lines[hit_line + 1], "  material: past paper")
+        self.assertNotIn(str(self.lecture), text)
+        self.assertEqual(
+            [(hit["path"], hit["material_type"]) for hit in parsed],
+            [(str(self.paper), "past_paper")],
+        )
+
+    def test_mcp_serialises_under_the_roots_of_the_query(self) -> None:
+        from seekr import cli_search
+        from seekr.mcp_server import McpServer
+
+        server = McpServer(
+            search_fn=self._then_replace_config(cli_search.get_hits),
+            similar_fn=self._then_replace_config(cli_search.get_similar_hits),
+        )
+        for tool, arguments in (
+            ("search", {"query": _QUERY}),
+            ("similar", {"path": str(self.lecture)}),
+        ):
+            with self.subTest(tool=tool):
+                self._restore_config()
+
+                response = _mcp_tool_call(server, tool, {**arguments, "material": "past-paper"})
+
+                self.assertFalse(response["result"]["isError"], response)
+                payload = json.loads(response["result"]["content"][0]["text"])
+                self.assertEqual(
+                    [(hit["path"], hit["material_type"]) for hit in payload],
+                    [(str(self.paper), "past_paper")],
+                )
+
+    def test_a_query_reads_the_config_once(self) -> None:
+        from seekr import cli_search
+        from seekr.mcp_server import McpServer
+
+        with mock.patch(
+            "seekr.cli_search.load_config", wraps=cli_search.load_config
+        ) as load_config:
+            _invoke_search(self, "--material", "past-paper", "--json")
+            self.assertEqual(load_config.call_count, 1)
+
+            load_config.reset_mock()
+            server = McpServer()
+            for tool, arguments in (
+                ("search", {"query": _QUERY}),
+                ("similar", {"path": str(self.lecture)}),
+            ):
+                with self.subTest(tool=tool):
+                    load_config.reset_mock()
+                    response = _mcp_tool_call(server, tool, arguments)
+                    self.assertFalse(response["result"]["isError"], response)
+                    self.assertEqual(load_config.call_count, 1)
+
+    def test_unfiltered_hits_keep_the_roots_of_the_query_too(self) -> None:
+        from seekr import cli_search
+
+        replacing = self._then_replace_config(cli_search.get_hits)
+        with mock.patch("seekr.cli_search.get_hits", replacing):
+            parsed = json.loads(_invoke_search(self, "--json").stdout)
+
+        self.assertEqual(
+            {hit["path"]: hit["material_type"] for hit in parsed},
+            {str(self.paper): "past_paper", str(self.lecture): "lecture"},
         )

@@ -220,10 +220,18 @@ def _default_similar(*args: Any, **kwargs: Any) -> list[Hit]:
     return get_similar_hits(*args, **kwargs)
 
 
-def _default_roots() -> Sequence[Path]:
-    from .cli_search import configured_material_roots
+def _hits_with_roots(query: Callable[[], list[Hit]]) -> tuple[list[Hit], Sequence[Path]]:
+    """Run one query; return its hits with the resolved roots it ran under.
 
-    return configured_material_roots()
+    Material labels are inferred relative to those roots.  They come from the
+    query itself, never from a second look at the config, so a hit is always
+    labelled under the roots that selected it.
+    """
+    from .cli_search import reset_query_roots, take_query_roots
+
+    reset_query_roots()
+    hits = query()
+    return hits, take_query_roots()
 
 
 def _optional_index(value: object, name: str) -> int | None:
@@ -629,7 +637,6 @@ class McpServer:
         similar_fn: Callable[..., list[Hit]] | None = None,
         get_section_fn: Callable[..., dict[str, Any]] | None = None,
         list_modules_fn: Callable[[], dict[str, Any]] | None = None,
-        roots_fn: Callable[[], Sequence[Path]] | None = None,
         version: str = __version__,
     ) -> None:
         self._search_fn = search_fn if search_fn is not None else _default_search
@@ -640,9 +647,6 @@ class McpServer:
         self._list_modules_fn = (
             list_modules_fn if list_modules_fn is not None else read_modules
         )
-        # Resolved configured roots, read per call so hit material labels
-        # follow the same roots as the search that produced the hits.
-        self._roots_fn = roots_fn if roots_fn is not None else _default_roots
         self._version = version
 
     def handle_message(self, request: Mapping[str, Any]) -> dict[str, Any] | None:
@@ -811,8 +815,8 @@ class McpServer:
         if tool_name == "search":
             return self._dispatch_search(arguments)
         if tool_name == "similar":
-            hits = self._dispatch_similar(arguments)
-            return self._hit_dicts(hits), len(hits)
+            hits, roots = _hits_with_roots(lambda: self._dispatch_similar(arguments))
+            return [_hit_to_dict(hit, roots) for hit in hits], len(hits)
         if tool_name == "get_section":
             return self._dispatch_get_section(arguments)
         if tool_name == "list_modules":
@@ -821,10 +825,6 @@ class McpServer:
             f"unknown tool: {tool_name!r}; expected 'search', 'similar', "
             "'get_section' or 'list_modules'"
         )
-
-    def _hit_dicts(self, hits: Sequence[Hit]) -> list[dict[str, Any]]:
-        roots = self._roots_fn() if hits else ()
-        return [_hit_to_dict(hit, roots) for hit in hits]
 
     def _dispatch_get_section(
         self, arguments: Mapping[str, Any]
@@ -886,16 +886,18 @@ class McpServer:
         if explain:
             extra["explain"] = True
 
-        hits = self._search_fn(
-            query,
-            k=k,
-            mode=mode,
-            per_file=per_file,
-            rerank=rerank,
-            path_prefix=path_prefix,
-            **extra,
+        hits, roots = _hits_with_roots(
+            lambda: self._search_fn(
+                query,
+                k=k,
+                mode=mode,
+                per_file=per_file,
+                rerank=rerank,
+                path_prefix=path_prefix,
+                **extra,
+            )
         )
-        hit_dicts = self._hit_dicts(hits)
+        hit_dicts = [_hit_to_dict(hit, roots) for hit in hits]
         if not spread:
             return hit_dicts, len(hits)
 
