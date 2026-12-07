@@ -1,6 +1,6 @@
 # Frozen service (development)
 
-The package version stays 0.3.0. This is not a released desktop app.
+The package version stays 0.3.1, the current PyPI release. This is not a released desktop app.
 
 Use a clean environment with the project's **default ONNX dependencies**, not
 the Torch extra. PyInstaller is an additional owner-installed build tool; the

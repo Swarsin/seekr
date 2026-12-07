@@ -119,7 +119,7 @@ mod tests {
     #[test]
     fn origin_requires_exact_loopback_host_and_normalized_port() {
         let endpoint = ServiceEndpoint {
-            port: 80, pid: 123, version: "0.3.0".into(), token: "synthetic".into(),
+            port: 80, pid: 123, version: "0.3.1".into(), token: "synthetic".into(),
         };
         assert!(endpoint.matches_origin("http", Some("127.0.0.1"), Some(80)));
         assert!(!endpoint.matches_origin("http", Some("localhost"), Some(80)));
@@ -130,21 +130,21 @@ mod tests {
     #[test]
     fn current_status_requires_identity_and_desktop_support() {
         let endpoint = ServiceEndpoint {
-            port: 80, pid: 123, version: "0.3.0".into(), token: "synthetic".into(),
+            port: 80, pid: 123, version: "0.3.1".into(), token: "synthetic".into(),
         };
         let status = |pid: u64, version: &str| serde_json::json!({
             "service": {"running": true, "pid": pid, "version": version},
             "activity": {"watch_paused": false},
         });
-        assert!(endpoint.is_current_status(&status(123, "0.3.0")));
-        assert!(!endpoint.is_current_status(&status(124, "0.3.0")));
+        assert!(endpoint.is_current_status(&status(123, "0.3.1")));
+        assert!(!endpoint.is_current_status(&status(124, "0.3.1")));
         assert!(!endpoint.is_current_status(&status(123, "0.4.0")));
         assert!(!endpoint.is_current_status(&serde_json::json!({
-            "service": {"running": true, "pid": 123, "version": "0.3.0"},
+            "service": {"running": true, "pid": 123, "version": "0.3.1"},
             "activity": {},
         })));
         assert!(!endpoint.is_current_status(&serde_json::json!({
-            "service": {"running": false, "pid": 123, "version": "0.3.0"},
+            "service": {"running": false, "pid": 123, "version": "0.3.1"},
             "activity": {"watch_paused": false},
         })));
     }
@@ -160,11 +160,11 @@ mod tests {
             let text = std::str::from_utf8(&request[..size]).unwrap();
             assert!(text.starts_with("GET /api/status HTTP/1.0\r\n"));
             assert!(text.contains("X-Seekr-Token: synthetic-test-token\r\n"));
-            let body = r#"{"service":{"running":true,"pid":123,"version":"0.3.0"},"activity":{"watch_paused":false}}"#;
+            let body = r#"{"service":{"running":true,"pid":123,"version":"0.3.1"},"activity":{"watch_paused":false}}"#;
             write!(stream, "HTTP/1.0 200 OK\r\nContent-Length: {}\r\n\r\n{}", body.len(), body).unwrap();
         });
         let endpoint = ServiceEndpoint {
-            port, pid: 123, version: "0.3.0".into(), token: "synthetic-test-token".into(),
+            port, pid: 123, version: "0.3.1".into(), token: "synthetic-test-token".into(),
         };
         assert!(endpoint.verify_identity().is_ok());
         worker.join().unwrap();

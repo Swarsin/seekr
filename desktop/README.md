@@ -1,8 +1,9 @@
 # Desktop development
 
 `src-tauri/` contains the Tauri v2 shell; `core/` contains testable lifecycle,
-loopback transport and settings code. Version stays **0.3.0**. This development
-implementation is not an accepted/released desktop app.
+loopback transport and settings code. Version matches the Python package
+(**0.3.1**). This development implementation is not an accepted/released
+desktop app.
 
 Core verification (offline; no toolchain or dependency installation):
 
@@ -16,9 +17,10 @@ cargo clippy --offline --manifest-path desktop/src-tauri/Cargo.toml -- -D warnin
 ```
 
 The lifecycle core validates handshake shape, version, port, token and owned
-child PID before accepting a service. Because development keeps version 0.3.0,
-attachment also checks
-for desktop API support; an older 0.3.0 service is refused with a clear message.
+child PID before accepting a service. Because development shares the released
+package version (0.3.1), attachment also checks for desktop API support; a
+service from the 0.3.1 PyPI release, which lacks that API, is refused with a
+clear message.
 A CLI-owned service has no child handle, so app cleanup cannot stop or kill it. Owned processes use EOF,
 bounded waiting and a kill fallback. Raw startup stdout/stderr are never copied
 to diagnostics. Restart eligibility is bounded to three attempts per 60 seconds.

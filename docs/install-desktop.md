@@ -1,7 +1,7 @@
 # Desktop app — development builds
 
 The desktop app is not released yet. Do not expect a 1.0 installer or a public
-download link. The existing 0.3.0 CLI/web installation remains supported; see
+download link. The existing 0.3.1 CLI/web installation remains supported; see
 [native installation](install-windows-macos.md).
 
 Owner-run `Desktop installers (development)` builds are intended to produce:

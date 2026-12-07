@@ -238,14 +238,14 @@ mod tests {
 
     fn handshake(event: &str) -> String {
         format!(
-            r#"{{"event":"{event}","port":8000,"pid":123,"version":"0.3.0","token":"abcdefghijklmnopqrstuvwxyz012345"}}"#
+            r#"{{"event":"{event}","port":8000,"pid":123,"version":"0.3.1","token":"abcdefghijklmnopqrstuvwxyz012345"}}"#
         )
     }
 
     #[test]
     fn accepts_both_events_without_logging_tokens() {
         for event in ["ready", "existing"] {
-            let info = parse_handshake(&handshake(event), "0.3.0").unwrap();
+            let info = parse_handshake(&handshake(event), "0.3.1").unwrap();
             assert_eq!(info.origin(), "http://127.0.0.1:8000");
             let service = Sidecar {
                 child: None,
@@ -258,9 +258,9 @@ mod tests {
     #[test]
     fn rejects_invalid_version_event_and_identity() {
         assert!(parse_handshake(&handshake("ready"), "0.4.0").is_err());
-        assert!(parse_handshake(&handshake("unexpected"), "0.3.0").is_err());
-        assert!(parse_handshake("garbage", "0.3.0").is_err());
-        assert!(parse_handshake(&handshake("ready").replace("8000", "0"), "0.3.0").is_err());
+        assert!(parse_handshake(&handshake("unexpected"), "0.3.1").is_err());
+        assert!(parse_handshake("garbage", "0.3.1").is_err());
+        assert!(parse_handshake(&handshake("ready").replace("8000", "0"), "0.3.1").is_err());
     }
 
     #[test]
@@ -280,11 +280,11 @@ mod tests {
         let mut command = Command::new("/bin/sh");
         command.args(["-c", concat!(
             "printf '{\"event\":\"ready\",\"port\":8000,\"pid\":%s,",
-            "\"version\":\"0.3.0\",\"token\":\"abcdefghijklmnopqrstuvwxyz012345\"}\\n' $$; ",
+            "\"version\":\"0.3.1\",\"token\":\"abcdefghijklmnopqrstuvwxyz012345\"}\\n' $$; ",
             "cat >/dev/null"
         )]);
         let mut service =
-            Sidecar::from_command(&mut command, "0.3.0", Duration::from_secs(2)).unwrap();
+            Sidecar::from_command(&mut command, "0.3.1", Duration::from_secs(2)).unwrap();
         assert!(service.is_owned());
         assert!(!service.has_exited());
         let start = Instant::now();
@@ -299,7 +299,7 @@ mod tests {
         let mut command = Command::new("/bin/sh");
         command.args(["-c", &format!("printf '%s\\n' '{}'", handshake("existing"))]);
         let mut service =
-            Sidecar::from_command(&mut command, "0.3.0", Duration::from_secs(2)).unwrap();
+            Sidecar::from_command(&mut command, "0.3.1", Duration::from_secs(2)).unwrap();
         assert!(!service.is_owned());
         service.shutdown();
         assert!(!service.has_exited());

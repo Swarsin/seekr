@@ -113,7 +113,7 @@ async function boot({quick = false, native = false, rejectSettings = false} = {}
     model: {state:"ready", model:"test", dim:8}, daemon:{present:false},
     config:{state:"ok", roots:1, path:"/synthetic/config.toml"},
     activity:{lane:"idle", job_id:null, watch_paused:false},
-    service:{running:true, pid:123, version:"0.3.0"},
+    service:{running:true, pid:123, version:"0.3.1"},
   };
   const settings = {revision:"r", week_pattern:"week(\\d+)", poll_interval_seconds:15, course_structure:true};
   const hit = {chunk_id:7, path:"/synthetic/notes.md", kind:"markdown", locator:"L1",

@@ -3,7 +3,7 @@
 This document is the contract for the local Seekr web interface. Any change to
 the contract must update this file and `src/seekr/web_contract.py` together.
 
-## Desktop support (development, package version remains 0.3.0)
+## Desktop support (development, package version remains 0.3.1)
 
 These additions preserve the existing Host/Origin/fetch-metadata, token, CSP,
 no-CORS and error-envelope rules. All API routes below require the token;
@@ -293,7 +293,7 @@ Do not add undocumented keys to `limits`; the frontend may rely on these names.
     "message": null
   },
   "activity": {"lane": "idle | search | model_check | index | download", "job_id": null},
-  "service": {"running": true, "pid": 12345, "version": "0.3.0"}
+  "service": {"running": true, "pid": 12345, "version": "0.3.1"}
 }
 ```
 
