@@ -1413,9 +1413,7 @@ class WebService:
                 {"top_k": "top_k must be an integer"},
             )
         clamped_top_k = max(TOPICS_TOP_K_MIN, min(TOPICS_TOP_K_MAX, top_k))
-        module_filter = module.strip() if module is not None else None
-        if not module_filter:
-            module_filter = None
+        module_filter = module if module else None
 
         cfg = self._load_config()
         snapshot = self._preflight_search(cfg)

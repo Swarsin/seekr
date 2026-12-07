@@ -162,6 +162,7 @@ def _request(
 
 
 def _write_config(tmp_path: Path, db_path: Path) -> Path:
+    tmp_path.mkdir(parents=True, exist_ok=True)
     cfg_path = tmp_path / "config.toml"
     cfg_path.write_text(
         'embed_model = "fake"\n'
@@ -302,6 +303,129 @@ def test_module_filtering_and_empty_index_behavior(tmp_path: Path) -> None:
         store.close()
 
 
+def test_idf_ranks_rare_week_term_above_frequent_multi_week_term(
+    tmp_path: Path,
+) -> None:
+    """Prove real IDF weighting: 1/4-week term strictly outranks 3/4-week term at equal TF."""
+    store = Store(tmp_path / "idf.db", "fake", _DIM, vector_quant="int8")
+    try:
+        # "xavier" sorts alphabetically AFTER "alpha" so alphabetical tie-breaking
+        # cannot accidentally satisfy the assertion; neither term is in all 4 weeks.
+        _add_doc(
+            store,
+            "/course/ml/week1/notes.md",
+            ["xavier xavier alpha alpha"],
+            module="ml",
+            week=1,
+        )
+        _add_doc(
+            store,
+            "/course/ml/week2/notes.md",
+            ["alpha kernel"],
+            module="ml",
+            week=2,
+        )
+        _add_doc(
+            store,
+            "/course/ml/week3/notes.md",
+            ["alpha boosting"],
+            module="ml",
+            week=3,
+        )
+        _add_doc(
+            store,
+            "/course/ml/week4/notes.md",
+            ["clustering centroids"],
+            module="ml",
+            week=4,
+        )
+        topics = extract_week_topics(store, module="ml", top_k=5)
+    finally:
+        store.close()
+
+    by_week = {item["week"]: item["terms"] for item in topics}
+    w1_terms = by_week[1]
+    assert isinstance(w1_terms, list)
+    assert "xavier" in w1_terms
+    assert "alpha" in w1_terms
+    assert w1_terms.index("xavier") < w1_terms.index("alpha")
+
+
+def test_exact_module_matching_preserves_leading_trailing_spaces(
+    tmp_path: Path,
+) -> None:
+    """Exact raw module labels with surrounding spaces must not collapse into siblings."""
+    db_path = tmp_path / "spaces.db"
+    store = Store(db_path, "fake", _DIM, vector_quant="int8")
+    try:
+        _add_doc(
+            store,
+            "/course/ml/week1/notes.md",
+            ["gradient descent optimization"],
+            module="ml",
+            week=1,
+        )
+        _add_doc(
+            store,
+            "/course/spaced/week1/notes.md",
+            ["quantum entanglement qubits"],
+            module=" ml ",
+            week=1,
+        )
+        exact_spaced = extract_week_topics(store, module=" ml ", top_k=5)
+        exact_plain = extract_week_topics(store, module="ml", top_k=5)
+    finally:
+        store.close()
+
+    assert len(exact_spaced) == 1
+    assert exact_spaced[0]["module"] == " ml "
+    assert "quantum" in exact_spaced[0]["terms"]
+    assert len(exact_plain) == 1
+    assert exact_plain[0]["module"] == "ml"
+    assert "gradient" in exact_plain[0]["terms"]
+
+    # Via HTTP /api/topics, %20ml%20 selects " ml " and not sibling "ml".
+    cfg_path = _write_config(tmp_path, db_path)
+    with _running_service_server(cfg_path) as (server, token):
+        auth = {"X-Seekr-Token": token}
+        spaced_resp = _request(server, "GET", "/api/topics?module=%20ml%20", headers=auth)
+        assert spaced_resp.status == 200
+        spaced_topics = spaced_resp.json()["topics"]
+        assert len(spaced_topics) == 1
+        assert spaced_topics[0]["module"] == " ml "
+        assert "quantum" in spaced_topics[0]["terms"]
+
+        plain_resp = _request(server, "GET", "/api/topics?module=ml", headers=auth)
+        assert plain_resp.status == 200
+        plain_topics = plain_resp.json()["topics"]
+        assert len(plain_topics) == 1
+        assert plain_topics[0]["module"] == "ml"
+        assert "gradient" in plain_topics[0]["terms"]
+
+    # When only "ml" exists (no " ml " sibling), " ml " must not silently select "ml".
+    only_plain_db = tmp_path / "only_plain.db"
+    only_plain = Store(only_plain_db, "fake", _DIM, vector_quant="int8")
+    try:
+        _add_doc(
+            only_plain,
+            "/course/ml/week1/notes.md",
+            ["gradient descent optimization"],
+            module="ml",
+            week=1,
+        )
+        assert extract_week_topics(only_plain, module=" ml ", top_k=5) == []
+    finally:
+        only_plain.close()
+
+    only_plain_cfg = _write_config(tmp_path / "only_plain_cfg", only_plain_db)
+    with _running_service_server(only_plain_cfg) as (server, token):
+        resp = _request(
+            server, "GET", "/api/topics?module=%20ml%20", headers={"X-Seekr-Token": token}
+        )
+        assert resp.status == 200
+        assert resp.json() == {"topics": []}
+
+
 def test_single_bucket_falls_back_to_term_frequency(tmp_path: Path) -> None:
     store = Store(tmp_path / "single.db", "fake", _DIM, vector_quant="int8")
     try:
@@ -348,6 +472,26 @@ def test_topics_endpoint_auth_and_method_enforcement(tmp_path: Path) -> None:
         )
         assert wrong_token.status == 403
         assert wrong_token.json()["error"]["code"] == "forbidden"
+
+        # Bad Host header -> 403 forbidden.
+        bad_host = _request(
+            server,
+            "GET",
+            "/api/topics",
+            headers={"Host": f"localhost:{server.bound_port}", "X-Seekr-Token": token},
+        )
+        assert bad_host.status == 403
+        assert bad_host.json()["error"]["code"] == "forbidden"
+
+        # Bad Origin header -> 403 forbidden.
+        bad_origin = _request(
+            server,
+            "GET",
+            "/api/topics",
+            headers={"Origin": "http://evil.example", "X-Seekr-Token": token},
+        )
+        assert bad_origin.status == 403
+        assert bad_origin.json()["error"]["code"] == "forbidden"
 
         # Cross-site fetch metadata rejected even with a valid token.
         cross_site = _request(
@@ -424,30 +568,41 @@ def test_topics_endpoint_schema_filtering_and_parameter_clamping(tmp_path: Path)
         assert encoded.status == 200
         assert encoded.json() == filtered.json()
 
-        # Lower clamp: top_k <= 0 clamps to 1.
-        for low in ("0", "-5"):
+        # Lower clamp: top_k <= 0 (including 30-digit negative) clamps to 1.
+        huge_neg = "-" + "9" * 30
+        for low in ("0", "-5", huge_neg):
             low_resp = _request(
                 server, "GET", f"/api/topics?module=chemistry&top_k={low}", headers=auth
             )
-            assert low_resp.status == 200
+            assert low_resp.status == 200, low
             assert len(low_resp.json()["topics"][0]["terms"]) == 1
 
-        # Upper clamp: top_k > 20 clamps to 20.
-        high_resp = _request(
-            server, "GET", "/api/topics?module=chemistry&top_k=99", headers=auth
-        )
-        assert high_resp.status == 200
-        assert len(high_resp.json()["topics"][0]["terms"]) == 20
+        # Upper clamp: top_k > 20 (including 30-digit positive) clamps to 20.
+        huge_pos = "9" * 30
+        for high in ("99", huge_pos, f"%2B{huge_pos}"):
+            high_resp = _request(
+                server, "GET", f"/api/topics?module=chemistry&top_k={high}", headers=auth
+            )
+            assert high_resp.status == 200, high
+            assert len(high_resp.json()["topics"][0]["terms"]) == 20
 
-        # Malformed or unknown query parameters return 400 invalid_request.
+        # Malformed, non-integer, bad percent-escape, or invalid UTF-8 query params -> 400.
         for bad_target in (
             "/api/topics?",
             "/api/topics?top_k=abc",
             "/api/topics?top_k=3.5",
             "/api/topics?top_k=",
+            "/api/topics?top_k=+",
+            "/api/topics?top_k=-",
             "/api/topics?unknown=1",
             "/api/topics?top_k=2&top_k=5",
             "/api/topics?module=a&module=b",
+            "/api/topics?module=bad%ZZescape",
+            "/api/topics?module=trailing%",
+            "/api/topics?module=short%2",
+            "/api/topics?module=%FF",
+            "/api/topics?module=%C0%AF",
+            "/api/topics?top_k=%FF",
             f"/api/topics?X-Seekr-Token={token}",
         ):
             bad = _request(server, "GET", bad_target, headers=auth)

@@ -260,9 +260,8 @@ def _topic_tokens(text: str) -> list[str]:
 
 
 def _resolve_topic_module(conn: Any, module: str) -> str | None:
-    """Match *module* against indexed module names (exact or display casefold)."""
-    raw = module.strip()
-    if not raw:
+    """Match *module* against indexed module names (exact raw first, then display)."""
+    if not module:
         return None
     rows = conn.execute(
         "SELECT DISTINCT module FROM documents WHERE module IS NOT NULL"
@@ -271,9 +270,13 @@ def _resolve_topic_module(conn: Any, module: str) -> str | None:
     if not known:
         return None
     for candidate in known:
-        if candidate == raw:
+        if candidate == module:
             return candidate
-    needle = display_module(raw).casefold()
+    if module != module.strip():
+        return None
+    needle = display_module(module).casefold()
+    if not needle:
+        return None
     matches = [
         candidate
         for candidate in known
@@ -298,7 +301,7 @@ def extract_week_topics(
     with store._lock:
         conn = store._connection()
         resolved_module: str | None = None
-        if module is not None and module.strip():
+        if module is not None and module != "":
             resolved_module = _resolve_topic_module(conn, module)
             if resolved_module is None:
                 return []

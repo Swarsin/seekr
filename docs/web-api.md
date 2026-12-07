@@ -152,12 +152,14 @@ diagnosable security rule, not a missing-token accident.
   `GET /api/preview/page`, and `GET /api/topics`. Preview routes accept only
   an exact single parameter `chunk=<id>` matching `^[1-9]\d{0,18}$` (no empty
   keys, duplicate keys, or extra parameters). `GET /api/topics` accepts
-  optional `module=<str>` and `top_k=<int>` (clamped to `1..20`, default `8`)
-  query parameters, rejecting empty query strings, duplicate keys, unknown
-  parameters, or non-integer `top_k` values. Missing or malformed query strings
-  return `400 invalid_request` (after Host/Origin/Fetch-Metadata/token checks).
-  All other known routes require exact request targets and reject any query
-  string with `400 invalid_request`.
+  optional `module=<str>` and `top_k=<int>` (signed ASCII integer clamped to
+  `1..20`, default `8`) query parameters, requiring strict percent-encoding and
+  valid UTF-8 and rejecting empty query strings, duplicate keys, unknown
+  parameters, malformed percent escapes (e.g. `%ZZ` or trailing `%`), invalid
+  UTF-8 sequences (e.g. `%FF`), or non-integer `top_k` values. Missing or
+  malformed query strings return `400 invalid_request` (after
+  Host/Origin/Fetch-Metadata/token checks). All other known routes require exact
+  request targets and reject any query string with `400 invalid_request`.
 - Request bodies and document text are never logged. Error messages must be
   safe for display and must not include document text.
 
@@ -722,11 +724,13 @@ model.
   loading any embedding model. Missing or empty databases return
   `{"topics": []}`. Unassigned documents (`module is None`) are omitted;
   buckets are sorted case-insensitively by `module` and ascending by `week`
-  (`null` last). Optional query parameters `module` (matching raw name or
-  case-insensitive display name; unmatched modules return `{"topics": []}`) and
-  `top_k` (integer clamped to `1..20`, default `8`) filter and bound the
-  returned terms. Common English stopwords, numeric-only tokens, and tokens
-  shorter than 3 characters are excluded.
+  (`null` last). Optional query parameters `module` (matching exact raw stored
+  name first without stripping leading/trailing whitespace, then unique
+  case-insensitive display name when no leading/trailing whitespace is present;
+  unmatched modules return `{"topics": []}`) and `top_k` (signed ASCII integer
+  clamped to `1..20`, default `8`) filter and bound the returned terms. Common
+  English stopwords, numeric-only tokens, and tokens shorter than 3 characters
+  are excluded.
 - `GET /api/preview?chunk=<id>` looks up an indexed chunk in a read-only Store
   and returns `{chunk, kind, path, locator, location, text, page_image}`. Unknown
   chunk IDs return `404 not_found`. `location` uses WSL-aware Windows path

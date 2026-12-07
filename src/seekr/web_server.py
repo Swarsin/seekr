@@ -26,7 +26,7 @@ from collections.abc import Callable
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
-from urllib.parse import parse_qsl, urlsplit
+from urllib.parse import unquote_to_bytes, urlsplit
 
 from . import pathnorm
 from .web_contract import (
@@ -79,7 +79,9 @@ _CONTENT_LENGTH_RE = re.compile(r"[0-9]+")
 _JOB_ID_RE = re.compile(r"[A-Za-z0-9_.~-]{1,200}")
 _PREVIEW_QUERY_RE = re.compile(r"chunk=([1-9][0-9]{0,18})")
 _PREVIEW_ROUTES = frozenset({"preview", "preview_page"})
-_TOPICS_INT_RE = re.compile(r"[+-]?[0-9]{1,18}")
+_TOPICS_INT_RE = re.compile(r"([+-]?)([0-9]+)")
+_TOPICS_BAD_PERCENT_RE = re.compile(r"%(?![0-9A-Fa-f]{2})")
+_TOPICS_MAX_INT_DIGITS = 18
 _TOPICS_QUERY_KEYS = frozenset({"module", "top_k"})
 
 #: Bounded post-response drain so an early error does not reset the client
@@ -426,38 +428,63 @@ def _validate_empty_body(body: dict[str, Any]) -> None:
         raise _invalid("request body must be an empty object")
 
 
+def _decode_query_component(raw: str) -> str:
+    """Strictly decode one application/x-www-form-urlencoded query component."""
+    if not raw.isascii():
+        raise _invalid("query string must be valid ASCII percent-encoded UTF-8")
+    if _TOPICS_BAD_PERCENT_RE.search(raw) is not None:
+        raise _invalid("malformed percent-encoding in query string")
+    raw_bytes = unquote_to_bytes(raw.replace("+", " "))
+    try:
+        decoded = raw_bytes.decode("utf-8", errors="strict")
+    except UnicodeDecodeError:
+        raise _invalid("query string must be valid UTF-8") from None
+    if _has_surrogate(decoded) or "\x00" in decoded:
+        raise _invalid("query string contains invalid characters")
+    return decoded
+
+
+def _parse_clamped_top_k(value: str) -> int:
+    """Parse a signed ASCII integer and clamp to ``1..20`` without unbounded ``int()``."""
+    match = _TOPICS_INT_RE.fullmatch(value)
+    if match is None:
+        raise _invalid("top_k must be an integer", field="top_k")
+    sign, digits = match.group(1), match.group(2)
+    significant = digits.lstrip("0")
+    if not significant or sign == "-":
+        return TOPICS_TOP_K_MIN
+    if len(significant) > _TOPICS_MAX_INT_DIGITS:
+        return TOPICS_TOP_K_MAX
+    return max(TOPICS_TOP_K_MIN, min(TOPICS_TOP_K_MAX, int(significant, 10)))
+
+
 def _parse_topics_query(raw_query: str) -> tuple[str | None, int]:
     """Parse optional ``module`` and ``top_k`` query parameters for ``/api/topics``."""
     if not raw_query:
         raise _invalid("query string must not be empty")
-    try:
-        pairs = parse_qsl(raw_query, keep_blank_values=True, strict_parsing=True)
-    except ValueError:
-        raise _invalid("malformed query string") from None
     seen: set[str] = set()
     module: str | None = None
     top_k = TOPICS_TOP_K_DEFAULT
-    for key, value in pairs:
+    for segment in raw_query.split("&"):
+        if not segment or "=" not in segment:
+            raise _invalid("malformed query string")
+        raw_key, _, raw_value = segment.partition("=")
+        key = _decode_query_component(raw_key)
         if key not in _TOPICS_QUERY_KEYS:
             raise _invalid("query string contains an unknown parameter")
         if key in seen:
             raise _invalid(f"duplicate {key} query parameter", field=key)
         seen.add(key)
-        if _has_surrogate(value) or "\x00" in value:
-            raise _invalid(f"{key} query parameter contains invalid characters", field=key)
+        value = _decode_query_component(raw_value)
         if key == "module":
             if len(value) > LIMITS["query_chars"]:
                 raise _invalid(
                     f"module must be at most {LIMITS['query_chars']} characters",
                     field="module",
                 )
-            stripped = value.strip()
-            module = stripped or None
+            module = value if value else None
         else:
-            if not _TOPICS_INT_RE.fullmatch(value):
-                raise _invalid("top_k must be an integer", field="top_k")
-            parsed = int(value, 10)
-            top_k = max(TOPICS_TOP_K_MIN, min(TOPICS_TOP_K_MAX, parsed))
+            top_k = _parse_clamped_top_k(value)
     return module, top_k
 
 
