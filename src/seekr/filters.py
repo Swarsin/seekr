@@ -7,9 +7,16 @@ import time
 from collections.abc import Sequence
 from datetime import datetime
 
-from .course import display_module
+from .course import MATERIAL_TYPES, display_module
 
-__all__ = ["VALID_KINDS", "normalise_kind", "parse_since", "parse_week", "resolve_module"]
+__all__ = [
+    "VALID_KINDS",
+    "normalise_kind",
+    "normalize_material_type",
+    "parse_since",
+    "parse_week",
+    "resolve_module",
+]
 
 VALID_KINDS = frozenset(
     {"pdf", "code", "markdown", "transcript", "text", "word", "slides", "notebook"}
@@ -23,6 +30,7 @@ _DURATION_MULTIPLIERS = {
 }
 _DURATION_RE = re.compile(r"^\s*(\d+)\s*([mhdw])\s*$", re.IGNORECASE)
 _WEEK_RE = re.compile(r"^\s*(\d+)\s*(?:-\s*(\d+)\s*)?$")
+_MATERIAL_RE = re.compile(r"[\s_-]+")
 
 
 def normalise_kind(kind: str | None) -> str | None:
@@ -38,6 +46,20 @@ def normalise_kind(kind: str | None) -> str | None:
         choices = ", ".join(sorted(VALID_KINDS))
         raise ValueError(f"unknown --kind value {kind!r}; expected one of: {choices}")
     return value
+
+
+def normalize_material_type(value: str | None) -> str | None:
+    """Validate a material type filter value and map it to a canonical label."""
+    if value is None:
+        return None
+    if not isinstance(value, str):
+        raise TypeError("material type filter must be a string")
+    raw = value.strip().lower()
+    canonical = _MATERIAL_RE.sub("_", raw)
+    if not raw or canonical not in MATERIAL_TYPES:
+        choices = ", ".join(MATERIAL_TYPES)
+        raise ValueError(f"unknown material type {value!r}; expected one of: {choices}")
+    return canonical
 
 
 def parse_since(value: str | None, *, now: float | None = None) -> int | None:
