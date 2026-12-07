@@ -55,10 +55,8 @@ def normalize_material_type(value: str | None) -> str | None:
     if not isinstance(value, str):
         raise TypeError("material type filter must be a string")
     raw = value.strip().lower()
-    if not raw:
-        return None
     canonical = _MATERIAL_RE.sub("_", raw)
-    if canonical not in MATERIAL_TYPES:
+    if not raw or canonical not in MATERIAL_TYPES:
         choices = ", ".join(MATERIAL_TYPES)
         raise ValueError(f"unknown material type {value!r}; expected one of: {choices}")
     return canonical

@@ -93,7 +93,6 @@ class InferMaterialTypeTests(unittest.TestCase):
             "exam-homework.pdf": "past_paper",
             "assignment-lab.md": "coursework",
             "hw-tut.md": "coursework",
-            "cheat-sheet.pdf": "coursework",  # "sheet" outranks the notes phrase
             "lab-lecture.pdf": "lab",
             "lecture-notes.md": "lecture",
             "notes-slides.pdf": "lecture",
@@ -101,6 +100,28 @@ class InferMaterialTypeTests(unittest.TestCase):
         }
         for rel, expected in cases.items():
             self.assertEqual(self.infer(rel), expected, rel)
+
+    def test_compound_keywords_match_atomically(self) -> None:
+        cases = {
+            "cheat-sheet.pdf": "notes",
+            "revision/cheat sheet.md": "notes",
+            "cheat-sheets.pdf": "notes",
+            "cheat sheet revision.pdf": "notes",
+            # a keyword outside the consumed compound span still follows precedence
+            "cheat-sheet-coursework.pdf": "coursework",
+            "problem-set-notes.pdf": "coursework",
+            "past-paper-notes.pdf": "past_paper",
+        }
+        for rel, expected in cases.items():
+            self.assertEqual(self.infer(rel), expected, rel)
+
+    def test_phrases_never_join_across_segments(self) -> None:
+        self.assertEqual(self.infer("past/paper/lecture.pdf"), "lecture")
+        self.assertIsNone(self.infer("past/papers/2023.pdf"))
+        self.assertIsNone(self.infer("problem/set/answers.pdf"))
+        # a compound inside a single segment still matches
+        self.assertEqual(self.infer("Past Papers/2023.pdf"), "past_paper")
+        self.assertEqual(self.infer("problem-set/week1.pdf"), "coursework")
 
     def test_word_boundary_safety(self) -> None:
         for name in (
@@ -166,10 +187,16 @@ class NormalizeMaterialTypeTests(unittest.TestCase):
         ):
             self.assertEqual(normalize_material_type(value), "past_paper", value)
 
-    def test_none_and_blank(self) -> None:
+    def test_none_passes_through(self) -> None:
         self.assertIsNone(normalize_material_type(None))
-        self.assertIsNone(normalize_material_type(""))
-        self.assertIsNone(normalize_material_type("   "))
+
+    def test_blank_raises_with_choices(self) -> None:
+        for value in ("", "   "):
+            with self.assertRaises(ValueError) as ctx:
+                normalize_material_type(value)
+            message = str(ctx.exception)
+            for material in MATERIAL_TYPES:
+                self.assertIn(material, message)
 
     def test_invalid_raises_with_choices(self) -> None:
         for value in ("quiz", "pastpaper", "lecture-notes", "past papers!"):
