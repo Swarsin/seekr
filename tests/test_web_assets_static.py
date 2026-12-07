@@ -240,3 +240,119 @@ class ServiceStatusCopyTests(unittest.TestCase):
             "Restart it so it sees the new folder",
         ):
             self.assertNotIn(advice, self.source)
+
+
+class _AttrCollector(HTMLParser):
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=True)
+        self.by_id: dict[str, dict[str, str | None]] = {}
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        attr_map = dict(attrs)
+        elem_id = attr_map.get("id")
+        if elem_id:
+            self.by_id[elem_id] = {"tag": tag, **attr_map}
+
+
+def _css_block(css: str, selector: str) -> str:
+    """Return the declarations of the first rule whose selector list is ``selector``."""
+    match = re.search(re.escape(selector) + r"\s*\{([^}]*)\}", css)
+    return match.group(1) if match else ""
+
+
+class SearchLayoutStaticTests(unittest.TestCase):
+    """The search view keeps preview, status and filters usable at small sizes."""
+
+    def setUp(self) -> None:
+        parser = _AttrCollector()
+        parser.feed(INDEX_HTML.read_text(encoding="utf-8"))
+        parser.close()
+        self.ids = parser.by_id
+        self.css = STYLES_CSS.read_text(encoding="utf-8")
+        self.js = APP_JS.read_text(encoding="utf-8")
+
+    def test_status_is_an_on_demand_popover_behind_a_masthead_badge(self) -> None:
+        badge = self.ids.get("status-badge")
+        self.assertIsNotNone(badge, "masthead needs a status badge button")
+        assert badge is not None
+        self.assertEqual(badge["tag"], "button")
+        self.assertEqual(badge.get("aria-controls"), "status-panel")
+        self.assertEqual(badge.get("aria-expanded"), "false")
+        self.assertIn("hidden", self.ids["status-panel"], "status panel starts closed")
+        self.assertIn("status-close", self.ids)
+
+    def test_preview_is_focusable_and_docks_as_a_drawer_on_narrow_screens(self) -> None:
+        self.assertEqual(self.ids["preview-title"].get("tabindex"), "-1")
+        self.assertIn("preview-backdrop", self.ids)
+        narrow = self.css.split("@media (max-width: 860px)", 1)
+        self.assertEqual(len(narrow), 2, "missing the 860px breakpoint")
+        drawer = narrow[1].split("@media", 1)[0]
+        self.assertRegex(drawer, r"\.preview-panel\s*\{[^}]*position:\s*fixed")
+        self.assertRegex(drawer, r"\.preview-backdrop\s*\{[^}]*position:\s*fixed")
+
+    def test_result_cards_drop_the_narrow_locator_gutter(self) -> None:
+        self.assertNotIn("--gutter", self.css)
+        self.assertNotIn("hit-locator", self.css)
+        self.assertIn(".hit-meta", self.css)
+        self.assertIn(".hit-pill", self.css)
+
+    def test_filters_summary_has_a_rotating_chevron(self) -> None:
+        self.assertIn("list-style: none", _css_block(self.css, ".filters-summary"))
+        self.assertIn("content:", _css_block(self.css, ".filters-summary::before"))
+        self.assertIn(
+            "rotate", _css_block(self.css, ".filters[open] > .filters-summary::before")
+        )
+
+    def test_quick_mode_hides_redundant_chrome_and_truncates_snippets(self) -> None:
+        self.assertRegex(
+            self.css,
+            r"\.quick-mode \.view-heading,\s*\.quick-mode #search-submit[^{]*\{\s*display:\s*none",
+        )
+        self.assertIn("position: sticky", _css_block(self.css, ".quick-mode .search-form"))
+        self.assertIn("overflow-y: auto", _css_block(self.css, ".quick-mode .results"))
+        snippet = _css_block(self.css, ".quick-mode .hit-snippet")
+        self.assertIn("text-overflow: ellipsis", snippet)
+        self.assertIn("white-space: nowrap", snippet)
+
+    def test_quick_mode_uses_a_combobox_with_active_descendant(self) -> None:
+        for needle in (
+            '"role", "combobox"',
+            '"aria-activedescendant"',
+            '"role", "listbox"',
+            '"role", "option"',
+            "quickPending",
+        ):
+            self.assertIn(needle, self.js)
+
+    def test_low_confidence_cue_and_spread_chip_labels(self) -> None:
+        self.assertIn("No exact word matches — showing closest semantic passages", self.js)
+        self.assertIn("Try Exact words", self.js)
+        self.assertRegex(self.js, r'chip\.setAttribute\("aria-label"')
+
+    def test_match_mode_change_reruns_the_shown_search(self) -> None:
+        listener = re.search(
+            r'querySelectorAll\(\'input\[name="mode"\]\'\)\.forEach\(function \(radio\) \{'
+            r"(.*?)\n    \}\);",
+            self.js,
+            re.DOTALL,
+        )
+        self.assertIsNotNone(listener)
+        assert listener is not None
+        self.assertIn("rerunCourseSearch()", listener.group(1))
+
+
+class SearchRobustnessStaticTests(unittest.TestCase):
+    """Searches can be superseded and narrow-screen checks stay feature-detected."""
+
+    def setUp(self) -> None:
+        self.js = APP_JS.read_text(encoding="utf-8")
+
+    def test_search_requests_are_abortable(self) -> None:
+        self.assertRegex(self.js, r'api\("POST", "/api/search", [^)]*signal')
+        self.assertIn("state.searchAbort.abort()", self.js)
+
+    def test_match_media_is_feature_detected(self) -> None:
+        for call in re.finditer(r"window\.matchMedia\(", self.js):
+            preceding = self.js[max(0, call.start() - 120):call.start()]
+            self.assertIn('typeof window.matchMedia === "function"', preceding)
+        self.assertIn("window.matchMedia(", self.js)

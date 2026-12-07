@@ -23,6 +23,7 @@
       <button type="button" class="view-tab" id="tab-settings" data-view="settings" aria-controls="view-settings">Settings</button>
     </nav>
     <p class="masthead-note">Runs on this computer only</p>
+    <button type="button" class="status-badge" id="status-badge" aria-controls="status-panel" aria-expanded="false">Loading…</button>
   </div>
 </header>
 
@@ -201,10 +202,12 @@
           <ol class="hit-list" id="hit-list" hidden></ol>
         </section>
 
+        <div class="preview-backdrop" id="preview-backdrop" hidden></div>
+
         <aside class="preview-panel" id="preview-panel" aria-labelledby="preview-title" hidden>
           <div class="preview-head">
             <div class="preview-titles">
-              <h2 class="preview-title" id="preview-title">Preview</h2>
+              <h2 class="preview-title" id="preview-title" tabindex="-1">Preview</h2>
               <p class="preview-location path-text" id="preview-location"></p>
             </div>
             <button type="button" class="button button-quiet preview-close" id="preview-close">Close</button>
@@ -290,10 +293,11 @@
     </section>
   </main>
 
-  <aside class="status-panel" id="status-panel" aria-labelledby="status-heading">
+  <aside class="status-panel" id="status-panel" aria-labelledby="status-heading" hidden>
     <div class="status-head">
-      <h2 class="panel-heading" id="status-heading">Index status</h2>
+      <h2 class="panel-heading" id="status-heading" tabindex="-1">Index status</h2>
       <button type="button" class="button button-link" id="status-refresh">Refresh</button>
+      <button type="button" class="button button-quiet status-close" id="status-close">Close</button>
     </div>
 
     <div class="status-block" id="config-block" hidden></div>

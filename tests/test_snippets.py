@@ -106,6 +106,22 @@ class SnippetTests(unittest.TestCase):
         self.assertEqual(quoted.text, "Quoted heading bullet point")
         self.assertEqual([quoted.text[a:b] for a, b in quoted.highlights], ["bullet"])
 
+    def test_heading_and_body_words_never_run_together(self) -> None:
+        cases = {
+            "closing hashes": "## Variance ##\nBias grows with model rigidity.",
+            "setext underline": "Variance\n========\nBias grows with model rigidity.",
+            "setext dashes": "Variance\n--------\nBias grows with model rigidity.",
+            "zero-width space": "Variance\u200bBias grows with model rigidity.",
+            "word joiner": "Variance\u2060Bias grows with model rigidity.",
+            "byte order mark": "Variance\ufeffBias grows with model rigidity.",
+        }
+        for label, text in cases.items():
+            with self.subTest(label):
+                snippet = make_snippet(text, "bias")
+                self.assertEqual(snippet.text, "Variance Bias grows with model rigidity.")
+                marked = [snippet.text[a:b] for a, b in snippet.highlights]
+                self.assertEqual(marked, ["Bias"])
+
     def test_empty_query_for_similar(self) -> None:
         snippet = make_snippet("First sentence here. Second sentence later.", "")
         self.assertEqual(snippet.highlights, ())

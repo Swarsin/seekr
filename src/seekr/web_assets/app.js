@@ -26,6 +26,9 @@
   var desktopSettings = null;
   var desktopVersion = null;
   var quickTimer = null;
+  // True between a quick-search keystroke and its reply: earlier rows stay
+  // on screen, dimmed, instead of flashing blank on every key.
+  var quickPending = false;
 
   function tauri() {
     return window.__TAURI__ && window.__TAURI__.core ? window.__TAURI__.core : null;
@@ -52,6 +55,12 @@
     searchSeq: 0,
     searchInFlight: false,
     searchQueued: false,
+    searchAbort: null,
+    searchOwner: null,
+    pinnedSpreadGroup: null,
+    widenedSpreadKey: null,
+    lastLowConfidence: false,
+    previewReturnChunkId: null,
     searchShown: false,
     searchError: null,
     lastHits: [],
@@ -85,6 +94,8 @@
     rootsNotice: null,
     pollInFlight: false,
     finishedJobs: Object.create(null),
+    statusOpen: false,
+    lastMode: "hybrid",
   };
 
   var KIND_LABELS = {
@@ -652,6 +663,7 @@
       }
     }
     renderCourseFilters();
+    renderResultsState();
   }
 
   function courseModules() {
@@ -743,7 +755,75 @@
     node.className = "status-value" + (tone ? " is-" + tone : "");
   }
 
+  function renderStatusBadge() {
+    var badge = byId("status-badge");
+    var st = state.status;
+    var text = "Loading…";
+    var tone = null;
+    if (!state.connected && state.everConnected) {
+      text = "Offline";
+      tone = "bad";
+    } else if (st) {
+      var idx = st.index;
+      if (indexRunning()) {
+        text = "Updating index…";
+        tone = "warn";
+      } else if (configInvalid()) {
+        text = "Settings need fixing";
+        tone = "bad";
+      } else if (idx.state === "ready") {
+        text = "Ready" + (isCount(idx.documents) ? " · " + formatCount(idx.documents) + (idx.documents === 1 ? " doc" : " docs") : "");
+        tone = st.model.state === "unavailable" || (isCount(idx.last_error_count) && idx.last_error_count > 0) ? "warn" : "ok";
+      } else if (idx.state === "missing" || idx.state === "empty") {
+        text = "Not indexed yet";
+        tone = "off";
+      } else if (idx.state === "incompatible") {
+        text = "Index needs rebuilding";
+        tone = "bad";
+      } else if (idx.state === "error") {
+        text = "Index can’t be read";
+        tone = "bad";
+      }
+    }
+    badge.textContent = text;
+    badge.className = "status-badge" + (tone ? " is-" + tone : "");
+    badge.setAttribute("aria-label", "Index status: " + text);
+  }
+
+  function setStatusOpen(open, moveFocus) {
+    state.statusOpen = open;
+    show(byId("status-panel"), open);
+    byId("status-badge").setAttribute("aria-expanded", open ? "true" : "false");
+    if (!moveFocus) {
+      return;
+    }
+    if (open) {
+      byId("status-heading").focus();
+    } else {
+      byId("status-badge").focus();
+    }
+  }
+
+  function closeStatusOnOutsideClick(event) {
+    if (!state.statusOpen) {
+      return;
+    }
+    var path = typeof event.composedPath === "function" ? event.composedPath() : [];
+    if (!path.length) {
+      for (var node = event.target; node; node = node.parentElement) {
+        path.push(node);
+      }
+    }
+    for (var i = 0; i < path.length; i += 1) {
+      if (path[i] && (path[i].id === "status-panel" || path[i].id === "status-badge")) {
+        return;
+      }
+    }
+    setStatusOpen(false, false);
+  }
+
   function renderStatus() {
+    renderStatusBadge();
     var st = state.status;
     var indexState = byId("index-state");
     var indexFacts = byId("index-facts");
@@ -1203,6 +1283,7 @@
   }
 
   function renderJob() {
+    renderStatusBadge();
     var box = byId("job");
     var body = byId("job-body");
     var heading = byId("job-heading");
@@ -1548,7 +1629,7 @@
     return "";
   }
 
-  function buildSearchRequest() {
+  function buildSearchRequest(overrides) {
     var query = byId("query").value;
     var body = { query: query, mode: selectedMode(), spread: true };
     var limits = session.limits || {};
@@ -1566,6 +1647,12 @@
       body.k = Math.min(body.k, 8);
       body.per_file = 1;
       body.spread = false;
+    }
+    if (overrides && typeof overrides.k === "number") {
+      body.k = overrides.k;
+    }
+    if (overrides && typeof overrides.perFile === "number") {
+      body.per_file = overrides.perFile;
     }
     var mod = byId("module-filter").value;
     if (mod) {
@@ -1609,7 +1696,7 @@
   function setSearchBusy(busy) {
     var submit = byId("search-submit");
     state.searchInFlight = busy;
-    byId("results").setAttribute("aria-busy", busy ? "true" : "false");
+    byId("results").setAttribute("aria-busy", busy || quickPending ? "true" : "false");
     submit.textContent = busy ? "Searching…" : "Search";
     if (busy) {
       submit.setAttribute("aria-disabled", "true");
@@ -1618,10 +1705,33 @@
     }
   }
 
-  async function runSearch() {
+  // Abort the in-flight search and make sure its reply can never render.
+  function cancelPendingSearch() {
+    if (!state.searchInFlight && !state.searchQueued) {
+      return;
+    }
+    if (state.searchAbort) {
+      state.searchAbort.abort();
+    }
+    state.searchAbort = null;
+    state.searchOwner = null;
+    state.searchQueued = false;
+    state.searchSeq += 1;
+    setSearchBusy(false);
+    setText(byId("results-meta"), "");
+  }
+
+  // options.supersede: a control changed what the pending search should be,
+  // so abort it and start over instead of queueing behind a stale request.
+  // options.k: a one-off result count that leaves the visible filter alone.
+  async function runSearch(options) {
+    var opts = options || {};
     if (quickMode && quickTimer) {
       window.clearTimeout(quickTimer);
       quickTimer = null;
+    }
+    if (opts.supersede) {
+      cancelPendingSearch();
     }
     if (state.searchInFlight) {
       if (!state.searchQueued) {
@@ -1631,7 +1741,8 @@
       }
       return;
     }
-    var built = buildSearchRequest();
+    quickPending = false;
+    var built = buildSearchRequest({ k: opts.k, perFile: opts.perFile });
     var seq = ++state.searchSeq;
     var results = byId("results");
 
@@ -1664,8 +1775,12 @@
 
     setSearchBusy(true);
     setText(byId("results-meta"), "Searching…");
+    var controller = typeof AbortController === "function" ? new AbortController() : null;
+    var owner = {};
+    state.searchAbort = controller;
+    state.searchOwner = owner;
     try {
-      var result = await api("POST", "/api/search", body);
+      var result = await api("POST", "/api/search", body, { signal: controller ? controller.signal : undefined });
       if (seq !== state.searchSeq || state.searchQueued) {
         return;
       }
@@ -1673,30 +1788,47 @@
       if (!data || !Array.isArray(data.hits)) {
         throw new ApiFailure("protocol", result.status, "protocol", "The server sent an unexpected search reply.");
       }
-      renderHits(body, data);
+      renderHits(body, data, opts.spreadGroup || null);
     } catch (err) {
       if (seq !== state.searchSeq || state.searchQueued || isAbort(err)) {
         return;
       }
       renderSearchFailure(err, body);
     } finally {
-      setSearchBusy(false);
-      if (state.searchQueued) {
-        state.searchQueued = false;
-        runSearch();
+      // A superseded search no longer owns the busy state or the queue.
+      if (state.searchOwner === owner) {
+        state.searchOwner = null;
+        state.searchAbort = null;
+        setSearchBusy(false);
+        if (state.searchQueued) {
+          state.searchQueued = false;
+          runSearch();
+        }
       }
+    }
+  }
+
+  function collapseQuickCombobox() {
+    if (quickMode) {
+      byId("query").setAttribute("aria-expanded", "false");
+      byId("query").removeAttribute("aria-activedescendant");
     }
   }
 
   function clearHits() {
     clear(byId("hit-list"));
     show(byId("hit-list"), false);
+    if (quickMode) {
+      byId("query").setAttribute("aria-expanded", "false");
+      byId("query").removeAttribute("aria-activedescendant");
+    }
     clear(byId("spread-strip"));
     show(byId("spread-strip"), false);
     setText(byId("results-meta"), "");
   }
 
   function showSearchError(node) {
+    state.pinnedSpreadGroup = null;
     state.searchShown = false;
     state.searchError = node;
     state.lastHits = [];
@@ -1786,15 +1918,17 @@
   }
 
   function findSelectedSpreadGroup() {
-    if (!state.selectedSpreadKey || !Array.isArray(state.lastSpread)) {
+    if (!state.selectedSpreadKey) {
       return null;
     }
-    for (var i = 0; i < state.lastSpread.length; i += 1) {
-      if (spreadKey(state.lastSpread[i]) === state.selectedSpreadKey) {
-        return state.lastSpread[i];
+    var groups = Array.isArray(state.lastSpread) ? state.lastSpread : [];
+    for (var i = 0; i < groups.length; i += 1) {
+      if (spreadKey(groups[i]) === state.selectedSpreadKey) {
+        return groups[i];
       }
     }
-    return null;
+    var pinned = state.pinnedSpreadGroup;
+    return pinned && spreadKey(pinned) === state.selectedSpreadKey ? pinned : null;
   }
 
   function hitMatchesSpreadGroup(hit, group) {
@@ -1809,6 +1943,63 @@
     var hitWeek = typeof hit.week === "number" && isFinite(hit.week) ? hit.week : null;
     var groupWeek = typeof group.week === "number" && isFinite(group.week) ? group.week : null;
     return hitMod === groupMod && hitWeek === groupWeek;
+  }
+
+  function spreadChipAriaLabel(group, modLabel) {
+    var parts = [modLabel];
+    parts.push(typeof group.week === "number" && isFinite(group.week) ? "Week " + group.week : "no week label");
+    if (group.first) {
+      parts.push("first appearance");
+    }
+    if (Array.isArray(group.chunk_ids) && group.chunk_ids.length) {
+      parts.push(plural(group.chunk_ids.length, "passage", "passages"));
+    }
+    return parts.join(", ");
+  }
+
+  function ensureOption(selectEl, value, label) {
+    var exists = Array.prototype.some.call(selectEl.querySelectorAll("option"), function (opt) {
+      return opt.value === value;
+    });
+    if (!exists) {
+      var opt = el("option", null, label);
+      opt.value = value;
+      append(selectEl, opt);
+    }
+  }
+
+  // A group outside the current top-k slice gets its own search, scoped to
+  // its module and week, instead of an empty list.
+  function scopeSearchToGroup(group) {
+    var moduleKnown = typeof group.module === "string" && courseModules().some(function (mod) {
+      return mod && mod.name === group.module;
+    });
+    var hasWeek = typeof group.week === "number" && isFinite(group.week);
+    if (!moduleKnown || !hasWeek) {
+      // Filters can't express "no module" or "no week", so fetch a wider,
+      // bounded slice with the current filters and keep the group selected.
+      if (state.widenedSpreadKey === spreadKey(group)) {
+        return false;
+      }
+      // Mirror the server's spread candidate query (k=30, per_file=2) with
+      // the largest allowed k, so the advertised group can be in the reply.
+      var limits = session.limits || {};
+      var perFile = Math.max(numberOr(limits.per_file_min, 1), Math.min(numberOr(limits.per_file_max, 10), 2));
+      runSearch({ supersede: true, k: numberOr(limits.k_max, 50), perFile: perFile, spreadGroup: group });
+      return true;
+    }
+    byId("module-filter").value = moduleKnown ? group.module : "";
+    renderWeekOptions();
+    ["week-from", "week-to"].forEach(function (id) {
+      var select = byId(id);
+      if (hasWeek) {
+        ensureOption(select, String(group.week), "Week " + group.week);
+      }
+      select.value = hasWeek ? String(group.week) : "";
+    });
+    renderFilterCount();
+    runSearch({ supersede: true });
+    return true;
   }
 
   function renderSpreadStrip() {
@@ -1861,8 +2052,14 @@
         var chip = el("button", cls, spreadChipLabel(group));
         chip.type = "button";
         chip.setAttribute("aria-pressed", isActive ? "true" : "false");
+        chip.setAttribute("aria-label", spreadChipAriaLabel(group, modLabel));
         chip.addEventListener("click", function () {
-          state.selectedSpreadKey = state.selectedSpreadKey === key ? null : key;
+          var selecting = state.selectedSpreadKey !== key;
+          var inSlice = state.lastHits.some(function (hit) { return hitMatchesSpreadGroup(hit, group); });
+          if (selecting && !inSlice && scopeSearchToGroup(group)) {
+            return;
+          }
+          state.selectedSpreadKey = selecting ? key : null;
           renderSpreadStrip();
           renderVisibleHits();
         });
@@ -1874,7 +2071,23 @@
     append(strip, rows);
   }
 
-  function renderHits(body, data) {
+  function hitHasHighlight(hit, terms) {
+    var text = str(hit.snippet);
+    if (Array.isArray(hit.highlights)) {
+      return hit.highlights.some(function (pair) {
+        return Array.isArray(pair) && pair.length >= 2 && Number(pair[0]) < Number(pair[1]) &&
+          Number(pair[1]) > 0 && Number(pair[0]) < text.length;
+      });
+    }
+    if (!terms.length || !text) {
+      return false;
+    }
+    return new RegExp("(" + terms.map(escapeRegExp).join("|") + ")", "iu").test(text);
+  }
+
+  // spreadGroup: set only on the reply to a widened group search, so an
+  // aborted or superseded request can never select a group on a newer reply.
+  function renderHits(body, data, spreadGroup) {
     state.searchShown = true;
     state.searchError = null;
     state.lastHits = (data.hits || []).filter(function (hit) {
@@ -1884,9 +2097,20 @@
     state.lastTookMs = data.took_ms;
     state.lastQuery = body.query.trim();
     state.lastTerms = queryTerms(body.query);
+    state.lastMode = body.mode;
+    // Judged once per reply, so a spread slice can never fake or hide it.
+    state.lastLowConfidence = body.mode === "hybrid" && state.lastHits.length > 0 &&
+      !state.lastHits.some(function (hit) { return hitHasHighlight(hit, state.lastTerms); });
     state.selectedSpreadKey = null;
-    state.activeHitIndex = -1;
+    state.widenedSpreadKey = null;
+    state.pinnedSpreadGroup = spreadGroup || null;
+    if (state.pinnedSpreadGroup) {
+      state.selectedSpreadKey = spreadKey(state.pinnedSpreadGroup);
+      state.widenedSpreadKey = state.selectedSpreadKey;
+    }
     closePreview();
+    // Quick search highlights the first row so Enter acts on it at once.
+    state.activeHitIndex = quickMode && state.lastHits.length ? 0 : -1;
 
     renderSpreadStrip();
     renderVisibleHits();
@@ -1902,6 +2126,7 @@
     var totalHits = state.lastHits.length;
     if (totalHits === 0) {
       show(list, false);
+      collapseQuickCombobox();
       setText(meta, "");
       state.visibleHits = [];
       state.activeHitIndex = -1;
@@ -1928,9 +2153,13 @@
 
     if (filtered.length === 0) {
       show(list, false);
+      collapseQuickCombobox();
       setText(meta, "Showing 0 of " + plural(totalHits, "passage", "passages") + ".");
+      var widened = state.widenedSpreadKey !== null && state.widenedSpreadKey === state.selectedSpreadKey;
       append(holder, notice("quiet", "No matching passages in this group", [
-        "This group was found in the broader course spread, outside the top " + formatCount(totalHits) + " results shown.",
+        widened ?
+          "A wider search of the top " + formatCount(totalHits) + " results still didn’t include passages from this group." :
+          "This group was found in the broader course spread, outside the top " + formatCount(totalHits) + " results shown.",
       ], [button("All results", "button-quiet", function () {
         state.selectedSpreadKey = null;
         renderSpreadStrip();
@@ -1943,6 +2172,18 @@
       append(list, renderHit(hit, i, state.lastTerms));
     });
     show(list, true);
+    if (quickMode) {
+      byId("query").setAttribute("aria-expanded", "true");
+    }
+    updateActiveHitClasses();
+    if (state.lastLowConfidence) {
+      append(holder, notice("quiet", null, ["No exact word matches — showing closest semantic passages."],
+        [button("Try Exact words", "button-secondary low-confidence-retry", function () {
+          setMode("keyword");
+          state.forcedFromMode = null;
+          runSearch();
+        })]));
+    }
 
     var took = formatTook(state.lastTookMs);
     var summary;
@@ -1977,6 +2218,13 @@
     return parts.join(" · ") || hit.path;
   }
 
+  // The preview location line already shows the full path and locator.
+  function previewTitleText(hit) {
+    var leaf = locatorLeaf(hit.locator);
+    var file = baseName(str(hit.path));
+    return (file && leaf ? file + " · " + leaf : file || leaf) || hitHeaderText(hit);
+  }
+
   function hitLocationText(hit, usePosix) {
     if (usePosix) {
       return str(hit.posix_location) || formatPosixLocation(hit.path, hit.locator);
@@ -1984,11 +2232,46 @@
     return str(hit.location) || str(hit.posix_location) || formatPosixLocation(hit.path, hit.locator);
   }
 
+  function rootRelativePath(path) {
+    var roots = state.roots && Array.isArray(state.roots.roots) ? state.roots.roots : [];
+    var best = "";
+    roots.forEach(function (root) {
+      var trimmed = str(root).replace(/[\\/]+$/, "");
+      if (trimmed && trimmed.length > best.length && path.length > trimmed.length + 1 &&
+          path.slice(0, trimmed.length) === trimmed && /[\\/]/.test(path.charAt(trimmed.length))) {
+        best = trimmed;
+      }
+    });
+    return best ? path.slice(best.length + 1) : path;
+  }
+
+  // The innermost heading of a section locator; the full breadcrumb goes in
+  // the pill's title so long heading paths never wrap the card.
+  function locatorLeaf(locator) {
+    var text = str(locator).trim();
+    if (text.charAt(0) === "§") {
+      var parts = text.slice(1).split(">");
+      var leaf = parts[parts.length - 1].trim();
+      if (leaf) {
+        return "§ " + leaf;
+      }
+    }
+    return describeLocator(text);
+  }
+
+  function hitPill(text, extraClass, title) {
+    var pill = el("span", "hit-pill" + (extraClass ? " " + extraClass : ""), text);
+    if (title) {
+      pill.setAttribute("title", title);
+    }
+    return pill;
+  }
+
   function renderHit(hit, index, terms) {
     var path = hit.path;
-    var locator = str(hit.locator);
-    var locDesc = describeLocator(locator);
+    var locDesc = describeLocator(str(hit.locator));
     var li = el("li", "hit");
+    li.id = "hit-row-" + index;
     li.tabIndex = -1;
     li.setAttribute("data-hit-index", String(index));
     if (typeof hit.chunk_id === "number") {
@@ -2001,52 +2284,15 @@
       li.classList.add("is-previewing");
     }
 
+    var mod = displayModule(hit.module);
+    var week = typeof hit.week === "number" && isFinite(hit.week) ? "Week " + hit.week : "";
     var nameId = "hit-name-" + index;
-    var head = el("div", "hit-head");
-    var name = el("h3", "hit-name", hitHeaderText(hit));
+    var name = el("h3", "hit-name", baseName(path));
     name.id = nameId;
-    append(head, name);
-
-    var kind = str(hit.kind);
-    if (kind) {
-      var kindLabel = Object.prototype.hasOwnProperty.call(KIND_LABELS, kind) ? KIND_LABELS[kind] : kind;
-      append(head, el("span", "hit-kind", kindLabel));
-    }
-    append(li, head);
-
-    append(li, el("p", "hit-path", path));
-
-    if (locDesc) {
-      var loc = el("p", "hit-locator");
-      append(loc, el("span", "visually-hidden", "Location: "), locDesc);
-      append(li, loc);
-    }
+    name.setAttribute("title", path);
 
     var snippet = el("p", "hit-snippet");
     appendSnippetHighlights(snippet, str(hit.snippet), hit.highlights, terms);
-    append(li, snippet);
-
-    var actions = el("div", "hit-actions");
-    var previewBtn = el("button", "button button-quiet hit-preview", "Preview");
-    previewBtn.type = "button";
-    previewBtn.setAttribute("aria-describedby", nameId);
-    previewBtn.addEventListener("click", function (event) {
-      event.stopPropagation();
-      selectAndPreviewHit(index);
-    });
-
-    var copyButton = el("button", "button button-quiet hit-copy", "Copy location");
-    copyButton.type = "button";
-    copyButton.setAttribute("aria-describedby", nameId);
-    var status = el("span", "copy-status");
-    status.setAttribute("aria-live", "polite");
-    copyButton.addEventListener("click", function (event) {
-      event.stopPropagation();
-      var text = hitLocationText(hit, byId("posix-toggle").checked);
-      copyLocation(text, actions, status, "copy-field-" + index);
-    });
-    append(actions, previewBtn, copyButton, status);
-    append(li, actions);
 
     li.addEventListener("click", function (event) {
       if (event.target && event.target.closest("button, a, input, label")) {
@@ -2055,16 +2301,101 @@
       selectAndPreviewHit(index);
     });
 
+    if (quickMode) {
+      // Two compact lines: name, course pill and locator; then one line of
+      // snippet. Enter or a click opens the preview, so no per-row buttons.
+      li.setAttribute("role", "option");
+      li.setAttribute("aria-selected", index === state.activeHitIndex ? "true" : "false");
+      var line = el("div", "hit-line");
+      append(line, name);
+      var course = [mod, week].filter(Boolean).join(" · ");
+      if (course) {
+        append(line, hitPill(course, "hit-pill-course"));
+      }
+      if (locDesc) {
+        append(line, el("span", "hit-loc", locatorLeaf(hit.locator)));
+      }
+      append(li, line, snippet);
+      return li;
+    }
+
+    var meta = el("div", "hit-meta");
+    if (mod) {
+      append(meta, hitPill(mod, "hit-pill-course"));
+    }
+    if (week) {
+      append(meta, hitPill(week, "hit-pill-course"));
+    }
+    var kind = str(hit.kind);
+    if (kind) {
+      append(meta, hitPill(Object.prototype.hasOwnProperty.call(KIND_LABELS, kind) ? KIND_LABELS[kind] : kind));
+    }
+    if (locDesc) {
+      append(meta, hitPill(locatorLeaf(hit.locator), "hit-pill-locator", locDesc));
+    }
+    if (meta.children.length) {
+      append(li, meta);
+    }
+    append(li, name);
+    var where = el("p", "hit-path", rootRelativePath(path));
+    where.setAttribute("title", path);
+    append(li, where, snippet);
+
+    var actions = el("div", "hit-actions");
+    var status = el("span", "copy-status");
+    status.setAttribute("aria-live", "polite");
+    var previewBtn = el("button", "button button-quiet hit-preview", "Preview");
+    previewBtn.type = "button";
+    previewBtn.setAttribute("aria-describedby", nameId);
+    previewBtn.addEventListener("click", function (event) {
+      event.stopPropagation();
+      selectAndPreviewHit(index);
+    });
+
+    var openBtn = el("button", "button button-quiet hit-open", "Open");
+    openBtn.type = "button";
+    openBtn.setAttribute("aria-describedby", nameId);
+    openBtn.addEventListener("click", function (event) {
+      event.stopPropagation();
+      openChunk(hit.chunk_id, status, openBtn);
+    });
+
+    var copyButton = el("button", "button button-quiet hit-copy", "Copy location");
+    copyButton.type = "button";
+    copyButton.setAttribute("aria-describedby", nameId);
+    copyButton.addEventListener("click", function (event) {
+      event.stopPropagation();
+      var text = hitLocationText(hit, byId("posix-toggle").checked);
+      copyLocation(text, actions, status, "copy-field-" + index);
+    });
+    append(actions, previewBtn, openBtn, copyButton, status);
+    append(li, actions);
     return li;
   }
 
   function updateActiveHitClasses() {
     var nodes = byId("hit-list").querySelectorAll(".hit");
+    var activeId = null;
     nodes.forEach(function (node, i) {
-      node.classList.toggle("is-active", i === state.activeHitIndex);
+      var active = i === state.activeHitIndex;
+      node.classList.toggle("is-active", active);
       var cid = Number(node.getAttribute("data-chunk-id"));
       node.classList.toggle("is-previewing", state.previewOpen && cid === state.previewChunkId);
+      if (quickMode) {
+        node.setAttribute("aria-selected", active ? "true" : "false");
+        if (active) {
+          activeId = node.id;
+        }
+      }
     });
+    if (quickMode) {
+      // Focus stays in the query; the combobox points at the selected row.
+      if (activeId) {
+        byId("query").setAttribute("aria-activedescendant", activeId);
+      } else {
+        byId("query").removeAttribute("aria-activedescendant");
+      }
+    }
   }
 
   function setActiveHit(index, shouldFocus) {
@@ -2078,7 +2409,7 @@
     var target = byId("hit-list").querySelector('.hit[data-hit-index="' + clamped + '"]');
     if (target) {
       target.scrollIntoView({ block: "nearest" });
-      if (shouldFocus) {
+      if (shouldFocus && !quickMode) {
         target.focus({ preventScroll: true });
       }
     }
@@ -2096,14 +2427,37 @@
           announce(error.message || String(error));
         });
       } else {
-        window.location.href = "/#preview=" + encodeURIComponent(String(selected.chunk_id));
+        window.location.href = "/#q=" + encodeURIComponent(state.lastQuery) +
+          "&preview=" + encodeURIComponent(String(selected.chunk_id));
       }
       return;
     }
-    openPreview(state.visibleHits[index]);
+    state.previewReturnChunkId = state.visibleHits[index].chunk_id;
+    openPreview(state.visibleHits[index], true);
   }
 
   // ---------------------------------------------------------------- preview & open
+
+  function isInside(node, container) {
+    for (var current = node; current; current = current.parentElement) {
+      if (current === container) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  // Below 860px the preview is a drawer over the results.
+  function previewIsOverlay() {
+    return state.previewOpen && typeof window.matchMedia === "function" &&
+      window.matchMedia("(max-width: 860px)").matches;
+  }
+
+  // Keys aimed at the preview (or at results hidden behind its drawer) must
+  // not drive the hit list.
+  function previewOwnsKeys(target) {
+    return state.previewOpen && (previewIsOverlay() || isInside(target, byId("preview-panel")));
+  }
 
   function revokePreviewObjectUrl() {
     var img = byId("preview-image");
@@ -2171,18 +2525,26 @@
     clear(byId("preview-copy-fallback"));
     show(byId("preview-copy-fallback"), false);
     show(byId("preview-panel"), false);
+    show(byId("preview-backdrop"), false);
     byId("results-and-preview").classList.remove("has-preview");
     updateActiveHitClasses();
 
-    if (restoreFocus && state.activeHitIndex >= 0) {
-      var activeNode = byId("hit-list").querySelector('.hit[data-hit-index="' + state.activeHitIndex + '"]');
+    // Return to the card that opened the preview, found by passage id
+    // because filtering can reorder or drop cards; else back to the query.
+    var returnId = state.previewReturnChunkId;
+    state.previewReturnChunkId = null;
+    if (restoreFocus) {
+      var activeNode = typeof returnId === "number" ?
+        byId("hit-list").querySelector('.hit[data-chunk-id="' + returnId + '"]') : null;
       if (activeNode) {
-        activeNode.focus({ preventScroll: true });
+        state.activeHitIndex = Number(activeNode.getAttribute("data-hit-index"));
+        updateActiveHitClasses();
       }
+      (activeNode || byId("query")).focus({ preventScroll: true });
     }
   }
 
-  async function openPreview(hit) {
+  async function openPreview(hit, moveFocus) {
     if (!hit || typeof hit.chunk_id !== "number" || !isFinite(hit.chunk_id) || hit.chunk_id <= 0) {
       return;
     }
@@ -2201,15 +2563,19 @@
     state.previewHit = hit;
     state.previewData = null;
 
-    byId("preview-title").textContent = hitHeaderText(hit);
+    byId("preview-title").textContent = previewTitleText(hit);
     updatePreviewLocationDisplay();
     byId("preview-text").textContent = "Loading preview…";
     setText(byId("preview-feedback"), "");
     byId("open-button").disabled = false;
     byId("copy-location").disabled = false;
     show(byId("preview-panel"), true);
+    show(byId("preview-backdrop"), true);
     byId("results-and-preview").classList.add("has-preview");
     updateActiveHitClasses();
+    if (moveFocus) {
+      byId("preview-title").focus({ preventScroll: true });
+    }
 
     try {
       var res = await api("GET", "/api/preview?chunk=" + encodeURIComponent(String(chunkId)), undefined, { signal: signal });
@@ -2221,7 +2587,7 @@
         throw new ApiFailure("protocol", res.status, "protocol", "The server sent an unexpected preview reply.");
       }
       state.previewData = preview;
-      byId("preview-title").textContent = hitHeaderText(hit);
+      byId("preview-title").textContent = previewTitleText(hit);
       updatePreviewLocationDisplay();
       byId("preview-text").textContent = preview.text;
 
@@ -2258,7 +2624,7 @@
     }
   }
 
-  async function openChunk(chunkId) {
+  async function openChunk(chunkId, statusEl, cardButton) {
     if (typeof chunkId !== "number" || !isFinite(chunkId) || chunkId <= 0) {
       return;
     }
@@ -2270,23 +2636,35 @@
     var feedback = byId("preview-feedback");
     state.openPending = true;
     openBtn.disabled = true;
+    if (cardButton) {
+      cardButton.disabled = true;
+    }
     if (state.previewOpen) {
       setText(feedback, "Opening…");
+    }
+    if (statusEl) {
+      setText(statusEl, "Opening…");
     }
     try {
       await api("POST", "/api/open", { chunk: targetId });
       if (state.previewOpen) {
         setText(feedback, "Opened in local app.");
       }
+      if (statusEl) {
+        setText(statusEl, "Opened");
+      }
       announce("Opened file.");
     } catch (err) {
-      if (err.kind === "network") {
-        return;
-      }
-      var msg = err.message || "Couldn’t open file.";
+      // A network failure already raised the connection banner; still replace
+      // "Opening…" so the card never looks busy forever.
+      var network = err.kind === "network";
+      var msg = network ? "Seekr isn’t responding. Reconnect, then try again." : (err.message || "Couldn’t open file.");
       if (state.previewOpen) {
         setText(feedback, msg);
-      } else {
+      }
+      if (statusEl) {
+        setText(statusEl, msg);
+      } else if (!state.previewOpen && !network) {
         var holder = byId("results-state");
         clear(holder);
         append(holder, notice("error", "Couldn’t open file", [msg]));
@@ -2295,6 +2673,9 @@
     } finally {
       state.openPending = false;
       openBtn.disabled = false;
+      if (cardButton) {
+        cardButton.disabled = false;
+      }
     }
   }
 
@@ -2347,13 +2728,20 @@
   }
 
   function activeFilterCount() {
-    var count = 0;
+    var count = advancedFilterCount();
     if (byId("module-filter").value) {
       count += 1;
     }
     if (byId("week-from").value || byId("week-to").value) {
       count += 1;
     }
+    return count;
+  }
+
+  // Only the controls inside the Filters disclosure; Module and Week sit
+  // outside it and show their own value.
+  function advancedFilterCount() {
+    var count = 0;
     if (byId("filter-path").value.trim()) {
       count += 1;
     }
@@ -2375,7 +2763,7 @@
   }
 
   function renderFilterCount() {
-    var n = activeFilterCount();
+    var n = advancedFilterCount();
     byId("filters-count").textContent = n ? "(" + n + " active)" : "";
     show(byId("since-date-field"), byId("filter-since").value === "date");
   }
@@ -2395,6 +2783,36 @@
       byId(id).removeAttribute("aria-invalid");
     });
     renderFilterCount();
+  }
+
+  function chooseModule(name) {
+    byId("module-filter").value = name;
+    renderWeekOptions();
+    byId("query").focus();
+    if (byId("query").value.trim()) {
+      runSearch({ supersede: true });
+    }
+  }
+
+  function appendModulePills(holder) {
+    var modules = courseModules().filter(function (mod) {
+      return mod && typeof mod.name === "string" && mod.name;
+    });
+    if (!modules.length) {
+      return;
+    }
+    var row = el("div", "module-pills");
+    row.setAttribute("role", "group");
+    row.setAttribute("aria-labelledby", "module-pills-label");
+    var label = el("span", "module-pills-label", "Search within");
+    label.id = "module-pills-label";
+    append(row, label);
+    modules.forEach(function (mod) {
+      append(row, button(str(mod.display) || mod.name, "button-quiet module-pill", function () {
+        chooseModule(mod.name);
+      }));
+    });
+    append(holder, row);
   }
 
   // Index/config states shown in the results area when no search is on screen.
@@ -2458,6 +2876,7 @@
     } else if (idx.state === "ready") {
       var docs = isCount(idx.documents) ? plural(idx.documents, "document", "documents") : "your documents";
       append(holder, notice("quiet", null, ["Search " + docs + " in your folders by words, meaning, or both."]));
+      appendModulePills(holder);
     }
 
     if (st.model.state === "unavailable" && !configInvalid() && idx.state === "ready") {
@@ -2863,18 +3282,31 @@
       setView("folders", false);
       return;
     }
-    var match = /^#preview=([1-9][0-9]{0,15})$/.exec(window.location.hash);
+    var match = /^#(?:q=([^&]*)&)?preview=([1-9][0-9]{0,15})$/.exec(window.location.hash);
     if (match && !quickMode) {
       setView("search", false);
-      var id = Number(match[1]);
+      var id = Number(match[2]);
       if (!Number.isSafeInteger(id)) { return; }
       window.history.replaceState(null, "",
         window.location.pathname + window.location.search);
+      var query = "";
+      try { query = decodeURIComponent(match[1] || ""); } catch (_) { query = ""; }
+      if (query.trim()) {
+        // Quick search hands over its query too: show its results beside the preview.
+        byId("query").value = query.slice(0, byId("query").maxLength > 0 ? byId("query").maxLength : 2000);
+        await runSearch();
+        for (var i = 0; i < state.visibleHits.length; i += 1) {
+          if (state.visibleHits[i].chunk_id === id) {
+            selectAndPreviewHit(i);
+            return;
+          }
+        }
+      }
       try {
         var result = await api("GET", "/api/preview?chunk=" + encodeURIComponent(String(id)));
         var preview = result.data;
         await openPreview({ chunk_id: id, path: preview.path, kind: preview.kind,
-          locator: preview.locator, location: preview.location });
+          locator: preview.locator, location: preview.location }, true);
       } catch (error) { announce(error.message || "The passage could not be opened."); }
     }
   }
@@ -3005,19 +3437,27 @@
       byId("query-hint").textContent = "↑/↓ selects · Enter previews in seekr · Ctrl/⌘+Enter opens the file · Esc closes";
       byId("filter-k").value = "8";
       byId("filter-per-file").value = "1";
-      byId("query").addEventListener("input", function () {
+      var quickQuery = byId("query");
+      quickQuery.setAttribute("role", "combobox");
+      quickQuery.setAttribute("aria-controls", "hit-list");
+      quickQuery.setAttribute("aria-autocomplete", "list");
+      quickQuery.setAttribute("aria-expanded", "false");
+      byId("hit-list").setAttribute("role", "listbox");
+      byId("hit-list").setAttribute("aria-label", "Results");
+      quickQuery.addEventListener("input", function () {
         window.clearTimeout(quickTimer);
         // Invalidate any reply for the previous text immediately, not only
         // after the debounce. Enter must never select a stale topic's result.
+        // The old rows stay visible, dimmed, until the new reply replaces them.
         state.searchSeq += 1;
-        state.searchShown = false;
         state.searchError = null;
         state.lastHits = [];
         state.lastSpread = [];
         state.visibleHits = [];
         state.activeHitIndex = -1;
-        clearHits();
-        clear(byId("results-state"));
+        quickPending = true;
+        byId("results").setAttribute("aria-busy", "true");
+        updateActiveHitClasses();
         quickTimer = window.setTimeout(runSearch, 150);
       });
       window.addEventListener("focus", function () { byId("query").focus(); });
@@ -3126,6 +3566,15 @@
     return false;
   }
 
+  // Quick-search shortcuts belong to the query box and the result list; any
+  // other control (such as the exact-words button) keeps its own keys.
+  function quickOwnsKeys(target) {
+    if (!target || target === document.body || target === document) {
+      return true;
+    }
+    return target === byId("query") || isInside(target, byId("hit-list"));
+  }
+
   function handleKeyDown(event) {
     var target = event.target;
     if (quickMode && event.key === "Escape") {
@@ -3134,12 +3583,16 @@
       else { byId("query").blur(); }
       return;
     }
-    if (quickMode && event.key === "Enter" && state.visibleHits.length &&
-        !isArrowBlockedTarget(target)) {
+    if (quickMode && event.key === "Enter" && state.visibleHits.length && quickOwnsKeys(target)) {
       event.preventDefault();
       var index = state.activeHitIndex < 0 ? 0 : state.activeHitIndex;
       if (event.ctrlKey || event.metaKey) { openChunk(state.visibleHits[index].chunk_id); }
       else { selectAndPreviewHit(index); }
+      return;
+    }
+    if (event.key === "Escape" && state.statusOpen) {
+      event.preventDefault();
+      setStatusOpen(false, true);
       return;
     }
     if (event.key === "Escape" && state.previewOpen) {
@@ -3152,7 +3605,7 @@
       return;
     }
 
-    if (event.key === "/" && !isEditableTarget(target)) {
+    if (event.key === "/" && !isEditableTarget(target) && !previewIsOverlay()) {
       event.preventDefault();
       if (state.view !== "search") {
         setView("search", false);
@@ -3165,7 +3618,8 @@
       return;
     }
 
-    if ((event.key === "ArrowDown" || event.key === "ArrowUp") && state.visibleHits.length && !isArrowBlockedTarget(target)) {
+    if ((event.key === "ArrowDown" || event.key === "ArrowUp") && state.visibleHits.length &&
+        !isArrowBlockedTarget(target) && !previewOwnsKeys(target) && (!quickMode || quickOwnsKeys(target))) {
       event.preventDefault();
       var delta = event.key === "ArrowDown" ? 1 : -1;
       var nextIndex;
@@ -3178,7 +3632,8 @@
       return;
     }
 
-    if (event.key === "Enter" && state.activeHitIndex >= 0 && state.activeHitIndex < state.visibleHits.length) {
+    if (event.key === "Enter" && state.activeHitIndex >= 0 && state.activeHitIndex < state.visibleHits.length &&
+        !previewOwnsKeys(target)) {
       var onHitCard = Boolean(target && target.classList && target.classList.contains("hit"));
       var interactive = Boolean(target && target.closest && target.closest("input, textarea, select, button, a, summary, [contenteditable]"));
       if (onHitCard || !interactive) {
@@ -3201,6 +3656,20 @@
   }
 
   // ---------------------------------------------------------------- wiring
+
+  function focusQueryOnLoad() {
+    if (quickMode || wizardActive || !state.connected || state.view !== "search" || state.previewOpen) {
+      return;
+    }
+    if (!byId("connection-banner").hidden) {
+      return;
+    }
+    var active = document.activeElement;
+    if (active && active !== document.body) {
+      return;
+    }
+    byId("query").focus();
+  }
 
   function init() {
     initExtra();
@@ -3240,16 +3709,20 @@
         setView(tab.getAttribute("data-view"), true);
       });
     });
+    var rerunCourseSearch = function () {
+      if (!byId("query").value.trim()) {
+        // Nothing to rerun, but a pending reply for older text is now obsolete.
+        cancelPendingSearch();
+      } else if (state.searchShown || state.searchInFlight) {
+        runSearch({ supersede: true });
+      }
+    };
     document.querySelectorAll('input[name="mode"]').forEach(function (radio) {
       radio.addEventListener("change", function () {
         state.forcedFromMode = null;
+        rerunCourseSearch();
       });
     });
-    var rerunCourseSearch = function () {
-      if (state.searchShown && byId("query").value.trim()) {
-        runSearch();
-      }
-    };
     byId("module-filter").addEventListener("change", function () {
       renderWeekOptions();
       rerunCourseSearch();
@@ -3267,10 +3740,21 @@
     byId("filters-clear").addEventListener("click", function () {
       clearFilters();
       byId("filter-path").focus();
+      rerunCourseSearch();
     });
     byId("preview-close").addEventListener("click", function () {
       closePreview(true);
     });
+    byId("preview-backdrop").addEventListener("click", function () {
+      closePreview(true);
+    });
+    byId("status-badge").addEventListener("click", function () {
+      setStatusOpen(!state.statusOpen, true);
+    });
+    byId("status-close").addEventListener("click", function () {
+      setStatusOpen(false, true);
+    });
+    document.addEventListener("click", closeStatusOnOutsideClick);
     byId("open-button").addEventListener("click", function () {
       if (state.previewChunkId) {
         openChunk(state.previewChunkId);
@@ -3314,6 +3798,7 @@
     renderFilterCount();
     renderAll();
     connect(false).then(async function () {
+      focusQueryOnLoad();
       await loadDesktopSettings();
       if (tauri() && state.connected && state.status) {
         try { await invoke("desktop_ready"); }
