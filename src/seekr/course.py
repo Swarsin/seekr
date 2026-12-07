@@ -1,4 +1,4 @@
-"""Derive course module and week labels from file paths."""
+"""Derive course module, week, and material labels from file paths."""
 
 from __future__ import annotations
 
@@ -10,6 +10,8 @@ from dataclasses import dataclass
 from pathlib import Path
 
 DEFAULT_WEEK_PATTERN: str = r"^(?:week|wk|w)[\s_-]*0*(\d{1,2})\b"
+
+MATERIAL_TYPES: tuple[str, ...] = ("lecture", "notes", "past_paper", "coursework", "lab")
 
 
 @dataclass(frozen=True)
@@ -75,6 +77,72 @@ def label_for(path: Path, roots: Sequence[Path], week_re: re.Pattern[str]) -> Co
         module = None
 
     return CourseLabel(module=module, week=week)
+
+
+_TOKEN_SPLIT_RE = re.compile(r"[\W_]+")
+
+
+def _tokens(text: str) -> list[str]:
+    return [token for token in _TOKEN_SPLIT_RE.split(text.casefold()) if token]
+
+
+# Keyword phrases per material type in deterministic precedence order; hyphens,
+# underscores and spaces are interchangeable, so each phrase appears once.
+_MATERIAL_KEYWORDS: tuple[tuple[str, tuple[str, ...]], ...] = (
+    ("past_paper", ("past paper", "exam", "midterm", "final", "mock")),
+    (
+        "coursework",
+        ("coursework", "cw", "assignment", "homework", "hw", "problem set", "pset", "sheet"),
+    ),
+    ("lab", ("lab", "tutorial", "tut", "practical", "workshop", "seminar", "exercise")),
+    ("lecture", ("lecture", "lec", "slides", "recording", "transcript", "handout")),
+    ("notes", ("notes", "note", "summary", "revision", "cheatsheet", "cheat sheet", "study")),
+)
+
+_MATERIAL_PHRASES: tuple[tuple[str, tuple[tuple[str, ...], ...]], ...] = tuple(
+    (material, tuple(tuple(_tokens(phrase)) for phrase in phrases))
+    for material, phrases in _MATERIAL_KEYWORDS
+)
+
+
+def _token_matches(token: str, keyword: str) -> bool:
+    if token == keyword:
+        return True
+    if not token.startswith(keyword):
+        return False
+    suffix = token[len(keyword):]
+    return suffix == "s" or suffix.isdigit()
+
+
+def _contains_phrase(tokens: Sequence[str], phrase: tuple[str, ...]) -> bool:
+    span = len(phrase)
+    if not span or len(tokens) < span:
+        return False
+    return any(
+        all(_token_matches(tokens[start + i], phrase[i]) for i in range(span))
+        for start in range(len(tokens) - span + 1)
+    )
+
+
+def infer_material_type(path: Path, root: Path | None = None) -> str | None:
+    """Infer a material type label for ``path`` from folder and file name tokens.
+
+    Tokens come from the path relative to ``root``, or from the file name alone
+    when ``root`` is None or the path is outside ``root``.  A keyword matches a
+    whole token, optionally followed by a plural ``s`` or digits (``labs``,
+    ``lecture4``), never a substring inside a longer word.  When several types
+    match, the fixed precedence ``past_paper > coursework > lab > lecture >
+    notes`` decides.
+    """
+    if root is not None and path.is_relative_to(root):
+        parts = path.relative_to(root).parts
+    else:
+        parts = (path.name,)
+    tokens = _tokens(" ".join(parts))
+    for material, phrases in _MATERIAL_PHRASES:
+        if any(_contains_phrase(tokens, phrase) for phrase in phrases):
+            return material
+    return None
 
 
 def display_module(name: str) -> str:
