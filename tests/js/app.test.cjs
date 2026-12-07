@@ -553,3 +553,117 @@ test("a failed direct Open restores the card and explains the failure", async ()
   assert.equal(openBtn.disabled, false);
   assert.equal(openBtn.textContent, "Open");
 });
+
+function pickMode(app, value) {
+  const radios = app.doc.querySelectorAll('input[name="mode"]');
+  radios.forEach(radio => { radio.checked = radio.value === value; });
+  return radios.find(radio => radio.value === value);
+}
+
+async function quickType(app, text) {
+  const query = app.doc.getElementById("query");
+  query.value = text;
+  await query.fire("input");
+  for (const callback of [...app.timers.values()]) callback();
+  await app.settle();
+  return query;
+}
+
+test("quick Enter on a button activates the button, not the selected result", async () => {
+  const plain = hitNamed("plain.md", {chunk_id:8, highlights:[]});
+  const app = await boot({quick:true, native:true, search: () => ({hits:[plain], took_ms:1})});
+  await quickType(app, "zebra");
+  const retry = buttonsIn(app.doc.getElementById("results-state")).find(node => node.textContent === "Try Exact words");
+  assert.ok(retry, "the quick reply shows the exact-words cue");
+  const event = await app.doc.fire("keydown", {target:retry, key:"Enter"});
+  assert.ok(!event.prevented, "the browser must activate the focused button");
+  assert.ok(!app.invokes.some(call => call.name === "show_in_main"));
+  const arrow = await app.doc.fire("keydown", {target:retry, key:"ArrowDown"});
+  assert.ok(!arrow.prevented);
+});
+
+test("a superseded widened search never pins its spread group on a newer reply", async () => {
+  const orphan = hitNamed("orphan.md", {chunk_id:50, module:null, week:null});
+  const replies = [];
+  const spread = [{module:"logic", week:1, first:true, chunk_ids:[7]}, {module:null, week:null, first:false, chunk_ids:[50]}];
+  const app = await boot({search: body => {
+    if (!replies.length) { replies.push(null); return {hits:[app.hit], took_ms:1, spread}; }
+    const d = deferred(); replies.push({body, d}); return d.promise;
+  }});
+  await searchFor(app, "alpha");
+  await app.doc.getElementById("spread-strip").querySelectorAll(".spread-chip")[1].fire("click");
+  await app.settle();
+  assert.equal(replies[1].body.k, 50, "the widened search is pending");
+  pickMode(app, "keyword").fire("change");
+  await app.settle();
+  replies[2].d.resolve({hits:[app.hit, orphan], took_ms:1, spread});
+  await app.settle();
+  replies[1].d.resolve({hits:[app.hit, orphan], took_ms:1, spread});
+  await app.settle();
+  assert.deepEqual(shownNames(app), ["notes.md", "orphan.md"], "the newer reply shows every hit");
+});
+
+test("the widened spread lookup uses the server's spread candidate cap per file", async () => {
+  const app = await boot({search: () => ({hits:[app.hit], took_ms:1,
+    spread:[{module:null, week:null, first:false, chunk_ids:[50]}]})});
+  app.doc.getElementById("filter-per-file").value = "1";
+  await searchFor(app, "alpha");
+  await app.doc.getElementById("spread-strip").querySelector(".spread-chip").fire("click");
+  await app.settle();
+  const wider = searchBodies(app).at(-1);
+  assert.equal(wider.k, 50);
+  assert.equal(wider.per_file, 2);
+  assert.equal(app.doc.getElementById("filter-per-file").value, "1");
+});
+
+test("slash does not focus the query behind the narrow-screen preview drawer", async () => {
+  const app = await boot({narrow:true});
+  await searchFor(app, "alpha");
+  await app.doc.getElementById("hit-list").querySelector(".hit-preview").fire("click");
+  await app.settle();
+  const event = await app.doc.fire("keydown", {target:app.doc.body, key:"/"});
+  assert.ok(app.doc.activeElement === app.doc.getElementById("preview-title"));
+  assert.ok(!event.prevented);
+});
+
+test("closing a preview after filtering returns focus to the same passage, or the query", async () => {
+  const hits = [hitNamed("a.md", {chunk_id:7}), hitNamed("b.md", {chunk_id:8, week:2}), hitNamed("c.md", {chunk_id:9, week:3})];
+  const app = await boot({search: () => ({hits, took_ms:1, spread:[
+    {module:"logic", week:2, first:false, chunk_ids:[8, 9]},
+    {module:"logic", week:3, first:false, chunk_ids:[9]},
+  ]})});
+  await searchFor(app, "alpha");
+  let cards = app.doc.getElementById("hit-list").querySelectorAll(".hit");
+  await cards[1].querySelector(".hit-preview").fire("click");
+  await app.settle();
+  const chips = () => app.doc.getElementById("spread-strip").querySelectorAll(".spread-chip");
+  await chips()[0].fire("click");
+  cards = app.doc.getElementById("hit-list").querySelectorAll(".hit");
+  assert.deepEqual(shownNames(app), ["b.md", "c.md"]);
+  await app.doc.getElementById("preview-close").fire("click");
+  assert.ok(app.doc.activeElement === cards[0], "focus returns to b.md, now first in the list");
+
+  await cards[0].querySelector(".hit-preview").fire("click");
+  await app.settle();
+  await chips()[1].fire("click");
+  assert.deepEqual(shownNames(app), ["c.md"]);
+  await app.doc.getElementById("preview-close").fire("click");
+  assert.ok(app.doc.activeElement === app.doc.getElementById("query"), "a filtered-out passage falls back to the query");
+});
+
+test("changing a control after clearing the query drops the obsolete pending search", async () => {
+  const replies = [];
+  const app = await boot({search: () => { const d = deferred(); replies.push(d); return d.promise; }});
+  app.doc.getElementById("query").value = "alpha";
+  app.doc.getElementById("search-form").fire("submit");
+  await app.settle();
+  app.doc.getElementById("query").value = "";
+  pickMode(app, "keyword").fire("change");
+  await app.settle();
+  assert.equal(app.calls.filter(call => call.url === "/api/search")[0].init.signal.aborted, true);
+  replies[0].resolve({hits:[app.hit], took_ms:1, spread:[]});
+  await app.settle();
+  assert.equal(app.doc.getElementById("hit-list").hidden, true, "the obsolete reply must not render");
+  assert.equal(app.doc.getElementById("results").getAttribute("aria-busy"), "false");
+  assert.equal(app.doc.getElementById("search-submit").textContent, "Search");
+});

@@ -58,10 +58,9 @@
     searchAbort: null,
     searchOwner: null,
     pinnedSpreadGroup: null,
-    pendingSpreadGroup: null,
     widenedSpreadKey: null,
     lastLowConfidence: false,
-    previewReturnIndex: -1,
+    previewReturnChunkId: null,
     searchShown: false,
     searchError: null,
     lastHits: [],
@@ -1652,6 +1651,9 @@
     if (overrides && typeof overrides.k === "number") {
       body.k = overrides.k;
     }
+    if (overrides && typeof overrides.perFile === "number") {
+      body.per_file = overrides.perFile;
+    }
     var mod = byId("module-filter").value;
     if (mod) {
       body.module = mod;
@@ -1703,6 +1705,22 @@
     }
   }
 
+  // Abort the in-flight search and make sure its reply can never render.
+  function cancelPendingSearch() {
+    if (!state.searchInFlight && !state.searchQueued) {
+      return;
+    }
+    if (state.searchAbort) {
+      state.searchAbort.abort();
+    }
+    state.searchAbort = null;
+    state.searchOwner = null;
+    state.searchQueued = false;
+    state.searchSeq += 1;
+    setSearchBusy(false);
+    setText(byId("results-meta"), "");
+  }
+
   // options.supersede: a control changed what the pending search should be,
   // so abort it and start over instead of queueing behind a stale request.
   // options.k: a one-off result count that leaves the visible filter alone.
@@ -1712,15 +1730,8 @@
       window.clearTimeout(quickTimer);
       quickTimer = null;
     }
-    if (state.searchInFlight && opts.supersede) {
-      if (state.searchAbort) {
-        state.searchAbort.abort();
-      }
-      state.searchAbort = null;
-      state.searchOwner = null;
-      state.searchQueued = false;
-      state.searchSeq += 1;
-      setSearchBusy(false);
+    if (opts.supersede) {
+      cancelPendingSearch();
     }
     if (state.searchInFlight) {
       if (!state.searchQueued) {
@@ -1731,7 +1742,7 @@
       return;
     }
     quickPending = false;
-    var built = buildSearchRequest({ k: opts.k });
+    var built = buildSearchRequest({ k: opts.k, perFile: opts.perFile });
     var seq = ++state.searchSeq;
     var results = byId("results");
 
@@ -1777,7 +1788,7 @@
       if (!data || !Array.isArray(data.hits)) {
         throw new ApiFailure("protocol", result.status, "protocol", "The server sent an unexpected search reply.");
       }
-      renderHits(body, data);
+      renderHits(body, data, opts.spreadGroup || null);
     } catch (err) {
       if (seq !== state.searchSeq || state.searchQueued || isAbort(err)) {
         return;
@@ -1817,7 +1828,6 @@
   }
 
   function showSearchError(node) {
-    state.pendingSpreadGroup = null;
     state.pinnedSpreadGroup = null;
     state.searchShown = false;
     state.searchError = node;
@@ -1971,9 +1981,11 @@
       if (state.widenedSpreadKey === spreadKey(group)) {
         return false;
       }
+      // Mirror the server's spread candidate query (k=30, per_file=2) with
+      // the largest allowed k, so the advertised group can be in the reply.
       var limits = session.limits || {};
-      state.pendingSpreadGroup = group;
-      runSearch({ supersede: true, k: numberOr(limits.k_max, 50) });
+      var perFile = Math.max(numberOr(limits.per_file_min, 1), Math.min(numberOr(limits.per_file_max, 10), 2));
+      runSearch({ supersede: true, k: numberOr(limits.k_max, 50), perFile: perFile, spreadGroup: group });
       return true;
     }
     byId("module-filter").value = moduleKnown ? group.module : "";
@@ -2073,7 +2085,9 @@
     return new RegExp("(" + terms.map(escapeRegExp).join("|") + ")", "iu").test(text);
   }
 
-  function renderHits(body, data) {
+  // spreadGroup: set only on the reply to a widened group search, so an
+  // aborted or superseded request can never select a group on a newer reply.
+  function renderHits(body, data, spreadGroup) {
     state.searchShown = true;
     state.searchError = null;
     state.lastHits = (data.hits || []).filter(function (hit) {
@@ -2089,9 +2103,7 @@
       !state.lastHits.some(function (hit) { return hitHasHighlight(hit, state.lastTerms); });
     state.selectedSpreadKey = null;
     state.widenedSpreadKey = null;
-    // Only the reply to a widened group search keeps that group selected.
-    state.pinnedSpreadGroup = state.pendingSpreadGroup;
-    state.pendingSpreadGroup = null;
+    state.pinnedSpreadGroup = spreadGroup || null;
     if (state.pinnedSpreadGroup) {
       state.selectedSpreadKey = spreadKey(state.pinnedSpreadGroup);
       state.widenedSpreadKey = state.selectedSpreadKey;
@@ -2420,7 +2432,7 @@
       }
       return;
     }
-    state.previewReturnIndex = index;
+    state.previewReturnChunkId = state.visibleHits[index].chunk_id;
     openPreview(state.visibleHits[index], true);
   }
 
@@ -2517,15 +2529,17 @@
     byId("results-and-preview").classList.remove("has-preview");
     updateActiveHitClasses();
 
-    var returnIndex = state.previewReturnIndex;
-    state.previewReturnIndex = -1;
+    // Return to the card that opened the preview, found by passage id
+    // because filtering can reorder or drop cards; else back to the query.
+    var returnId = state.previewReturnChunkId;
+    state.previewReturnChunkId = null;
     if (restoreFocus) {
-      if (returnIndex >= 0 && returnIndex < state.visibleHits.length) {
-        state.activeHitIndex = returnIndex;
+      var activeNode = typeof returnId === "number" ?
+        byId("hit-list").querySelector('.hit[data-chunk-id="' + returnId + '"]') : null;
+      if (activeNode) {
+        state.activeHitIndex = Number(activeNode.getAttribute("data-hit-index"));
         updateActiveHitClasses();
       }
-      var activeNode = returnIndex >= 0 ?
-        byId("hit-list").querySelector('.hit[data-hit-index="' + returnIndex + '"]') : null;
       (activeNode || byId("query")).focus({ preventScroll: true });
     }
   }
@@ -3552,6 +3566,15 @@
     return false;
   }
 
+  // Quick-search shortcuts belong to the query box and the result list; any
+  // other control (such as the exact-words button) keeps its own keys.
+  function quickOwnsKeys(target) {
+    if (!target || target === document.body || target === document) {
+      return true;
+    }
+    return target === byId("query") || isInside(target, byId("hit-list"));
+  }
+
   function handleKeyDown(event) {
     var target = event.target;
     if (quickMode && event.key === "Escape") {
@@ -3560,8 +3583,7 @@
       else { byId("query").blur(); }
       return;
     }
-    if (quickMode && event.key === "Enter" && state.visibleHits.length &&
-        !isArrowBlockedTarget(target)) {
+    if (quickMode && event.key === "Enter" && state.visibleHits.length && quickOwnsKeys(target)) {
       event.preventDefault();
       var index = state.activeHitIndex < 0 ? 0 : state.activeHitIndex;
       if (event.ctrlKey || event.metaKey) { openChunk(state.visibleHits[index].chunk_id); }
@@ -3583,7 +3605,7 @@
       return;
     }
 
-    if (event.key === "/" && !isEditableTarget(target)) {
+    if (event.key === "/" && !isEditableTarget(target) && !previewIsOverlay()) {
       event.preventDefault();
       if (state.view !== "search") {
         setView("search", false);
@@ -3597,7 +3619,7 @@
     }
 
     if ((event.key === "ArrowDown" || event.key === "ArrowUp") && state.visibleHits.length &&
-        !isArrowBlockedTarget(target) && !previewOwnsKeys(target)) {
+        !isArrowBlockedTarget(target) && !previewOwnsKeys(target) && (!quickMode || quickOwnsKeys(target))) {
       event.preventDefault();
       var delta = event.key === "ArrowDown" ? 1 : -1;
       var nextIndex;
@@ -3688,7 +3710,10 @@
       });
     });
     var rerunCourseSearch = function () {
-      if ((state.searchShown || state.searchInFlight) && byId("query").value.trim()) {
+      if (!byId("query").value.trim()) {
+        // Nothing to rerun, but a pending reply for older text is now obsolete.
+        cancelPendingSearch();
+      } else if (state.searchShown || state.searchInFlight) {
         runSearch({ supersede: true });
       }
     };
