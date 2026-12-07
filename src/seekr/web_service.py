@@ -39,7 +39,7 @@ from .config import (
 from .course import display_module
 from .locations import format_location
 from .web_config import add_root as config_add_root
-from .web_config import inspect_config, read_roots
+from .web_config import inspect_config, read_pins, read_roots, update_pin
 from .web_config import remove_root as config_remove_root
 from .web_contract import (
     LIMITS,
@@ -1108,6 +1108,39 @@ class WebService:
             )
         return snapshot
 
+    def _pin_spread(self, query: str) -> list[dict[str, object]]:
+        try:
+            result = self.search(SearchRequest(query, mode="keyword", k=1, spread=True))
+        except ApiError as exc:
+            if exc.code in {"busy", "incompatible_index", "index_unavailable"}:
+                return []
+            raise
+        except (OSError, sqlite3.DatabaseError):
+            return []
+        return list(result.spread or ())
+
+    def pins(self) -> dict[str, object]:
+        return {"pins": [{**pin, "spread": self._pin_spread(pin["query"])} for pin in read_pins()]}
+
+    def add_pin(self, query: str) -> dict[str, object]:
+        pin, created = update_pin(query, _now_iso())
+        assert pin is not None
+        return {"pin": {**pin, "spread": self._pin_spread(pin["query"])}, "created": created}
+
+    def remove_pin(self, query: str) -> bool:
+        _, removed = update_pin(query, None)
+        return removed
+
+    @staticmethod
+    def _resolved_roots(roots: Sequence[str]) -> tuple[str, ...]:
+        resolved = []
+        for root in roots:
+            try:
+                resolved.append(str(Path(root).expanduser().resolve()))
+            except (OSError, RuntimeError, ValueError):
+                resolved.append(root)
+        return tuple(resolved)
+
     # -- roots -------------------------------------------------------------
 
     def roots(self) -> RootsView:
@@ -1121,6 +1154,7 @@ class WebService:
             ) from exc
         return RootsView(
             roots=snapshot.roots,
+            resolved_roots=self._resolved_roots(snapshot.roots),
             config_path=str(snapshot.path),
             revision=snapshot.revision,
         )
@@ -1148,6 +1182,7 @@ class WebService:
         self._notify_roots_changed()
         return RootsView(
             roots=snapshot.roots,
+            resolved_roots=self._resolved_roots(snapshot.roots),
             config_path=str(snapshot.path),
             revision=snapshot.revision,
             daemon_restart_required=False,
@@ -1225,6 +1260,7 @@ class WebService:
 
         return RootsView(
             roots=snapshot.roots,
+            resolved_roots=self._resolved_roots(snapshot.roots),
             config_path=str(snapshot.path),
             revision=snapshot.revision,
         )

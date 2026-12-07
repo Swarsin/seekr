@@ -42,6 +42,10 @@ __all__ = [
     "WeekTopicDTO",
 ]
 
+PIN_QUERY_CHARS = 200
+PINS_MAX = 50
+
+
 #: Frozen request/retention limits.  ``GET /api/session`` returns exactly these keys.
 LIMITS: dict[str, int] = {
     "request_body_bytes": 65536,
@@ -64,6 +68,7 @@ ERROR_STATUS: dict[str, int] = {
     "invalid_request": 400,
     "invalid_root": 400,
     "roots_limit": 400,
+    "pins_limit": 409,
     "no_roots": 400,
     "forbidden": 403,
     "not_found": 404,
@@ -255,15 +260,19 @@ class RootsView:
     revision: str
     daemon_restart_required: bool = False  # deprecated: always false
     warning: str | None = None
+    resolved_roots: tuple[str, ...] | None = None
 
     def to_dict(self) -> dict[str, object]:
-        return {
+        result: dict[str, object] = {
             "roots": list(self.roots),
             "config_path": self.config_path,
             "revision": self.revision,
             "daemon_restart_required": self.daemon_restart_required,
             "warning": self.warning,
         }
+        if self.resolved_roots is not None:
+            result["resolved_roots"] = list(self.resolved_roots)
+        return result
 
 
 @dataclass(frozen=True)
@@ -434,6 +443,18 @@ class WebBackend(Protocol):
     def settings(self) -> dict[str, object]: ...
 
     def set_settings(self, values: dict[str, object], revision: str) -> dict[str, object]: ...
+
+    def pins(self) -> dict[str, object]:
+        """GET /api/pins returns saved queries with their current spread."""
+        ...
+
+    def add_pin(self, query: str) -> dict[str, object]:
+        """POST /api/pins returns the pin and whether it was created."""
+        ...
+
+    def remove_pin(self, query: str) -> bool:
+        """DELETE /api/pins returns whether the query was present."""
+        ...
 
     def scan_roots(self) -> dict[str, object]: ...
 

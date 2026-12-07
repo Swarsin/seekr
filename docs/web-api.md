@@ -134,7 +134,7 @@ diagnosable security rule, not a missing-token accident.
   `405 method_not_allowed` immediately after Host validation, before token or
   fetch-metadata checks, with no `Access-Control-Allow-*` headers. A cross-site
   preflight therefore fails without a usable CORS response.
-- POST bodies require `Content-Type: application/json` (an optional
+- POST and DELETE bodies require `Content-Type: application/json` (an optional
   `charset=utf-8` is allowed; other media types/characters are `415
   unsupported_media_type`). `Content-Length` is required and must be an
   unambiguous integer. `Transfer-Encoding`/chunked requests are `415
@@ -171,9 +171,12 @@ diagnosable security rule, not a missing-token accident.
 | --- | --- | --- | --- |
 | `GET /api/session` | No body; no query; `X-Seekr-Client: 1`; exact Host; valid Origin/Sec-Fetch as above | `200 {token: string, limits: object}`; no config contents | `400 invalid_request`, `403 forbidden`, `405 method_not_allowed`, `500 internal_error` |
 | `GET /api/status` | Token; no body; no query | `200` status object; never loads a model or takes the lifecycle lock | `400 invalid_request`, `403 forbidden`, `405 method_not_allowed`, `409 busy` (shutdown has begun), `500 internal_error` |
-| `GET /api/roots` | Token; no body; no query | `200 {roots: string[], config_path: string, revision: string}`; roots in stored order and form | `400 invalid_request`, `403 forbidden`, `405 method_not_allowed`, `409 config_invalid`, `500 internal_error` |
-| `POST /api/roots` | Token; no query; JSON `{path: string, revision: string}` | `200 {roots, config_path, revision, daemon_restart_required: false (deprecated), warning: null}` | `400 invalid_request`, `400 invalid_root`, `400 roots_limit`, `403 forbidden`, `405 method_not_allowed`, `409 busy`, `409 stale_config`, `409 duplicate_root`, `409 config_invalid`, `413 payload_too_large`, `415 unsupported_media_type`, `500 internal_error`, `500 config_write_failed` |
-| `POST /api/roots/remove` | Token; no query; JSON `{path: string, revision: string}` | `200 {roots, config_path, revision, daemon_restart_required: false (deprecated), warning: null}` | `400 invalid_request`, `400 invalid_root`, `403 forbidden`, `405 method_not_allowed`, `409 busy`, `409 stale_config`, `409 daemon_active`, `409 config_invalid`, `413 payload_too_large`, `415 unsupported_media_type`, `500 internal_error`, `500 config_write_failed` |
+| `GET /api/pins` | Token; no query or body | `200 {"pins":[pin, ...]}` in creation order | `400 invalid_request`, `403 forbidden`, `405 method_not_allowed`, `409 config_invalid`, `500 internal_error`, `503 daemon_failure` |
+| `POST /api/pins` | Token; no query; JSON exactly `{"query":string}` | `201 {"pin":pin,"created":true}` or `200 {"pin":pin,"created":false}` for an existing topic | `400 invalid_request`, `403 forbidden`, `405 method_not_allowed`, `409 config_invalid`, `409 pins_limit`, `413 payload_too_large`, `415 unsupported_media_type`, `500 internal_error`, `503 daemon_failure` |
+| `DELETE /api/pins` | Token; no query; JSON exactly `{"query":string}` | `200 {"removed":boolean}` | `400 invalid_request`, `403 forbidden`, `405 method_not_allowed`, `413 payload_too_large`, `415 unsupported_media_type`, `500 internal_error` |
+| `GET /api/roots` | Token; no body; no query | `200 {roots: string[], resolved_roots: string[], config_path: string, revision: string}`; roots in stored order and form | `400 invalid_request`, `403 forbidden`, `405 method_not_allowed`, `409 config_invalid`, `500 internal_error` |
+| `POST /api/roots` | Token; no query; JSON `{path: string, revision: string}` | `200 {roots, resolved_roots, config_path, revision, daemon_restart_required: false (deprecated), warning: null}` | `400 invalid_request`, `400 invalid_root`, `400 roots_limit`, `403 forbidden`, `405 method_not_allowed`, `409 busy`, `409 stale_config`, `409 duplicate_root`, `409 config_invalid`, `413 payload_too_large`, `415 unsupported_media_type`, `500 internal_error`, `500 config_write_failed` |
+| `POST /api/roots/remove` | Token; no query; JSON `{path: string, revision: string}` | `200 {roots, resolved_roots, config_path, revision, daemon_restart_required: false (deprecated), warning: null}` | `400 invalid_request`, `400 invalid_root`, `403 forbidden`, `405 method_not_allowed`, `409 busy`, `409 stale_config`, `409 daemon_active`, `409 config_invalid`, `413 payload_too_large`, `415 unsupported_media_type`, `500 internal_error`, `500 config_write_failed` |
 | `GET /api/course` | Token; no body; no query | `200 {modules: [{name, display, weeks, files}]}` | `400 invalid_request`, `403 forbidden`, `405 method_not_allowed`, `409 busy`, `409 config_invalid`, `409 incompatible_index`, `500 internal_error`, `503 index_unavailable` |
 | `GET /api/topics` | Token; no body; optional query `module=<str>`, `top_k=<int>` (clamped `1..20`, default `8`) | `200 {topics: [{module, week, doc_count, terms}]}` | `400 invalid_request`, `403 forbidden`, `405 method_not_allowed`, `409 busy`, `409 config_invalid`, `409 incompatible_index`, `500 internal_error`, `503 index_unavailable` |
 | `GET /api/preview?chunk=<id>` | Token; no body; exact query `chunk=<^[1-9]\d{0,18}$>` | `200 {chunk, kind, path, locator, location, text, page_image}` | `400 invalid_request`, `403 forbidden`, `404 not_found`, `405 method_not_allowed`, `409 busy`, `409 config_invalid`, `409 incompatible_index`, `500 internal_error`, `503 index_unavailable` |
@@ -206,6 +209,23 @@ The asset allowlist is exactly `("/", "/index.html", "/styles.css",
 Assets are loaded from package resources with
 `importlib.resources.files("seekr") / "web_assets"`, never from the working
 directory. `/` and `/index.html` serve the same packaged entry document.
+
+Pin responses use `{"query":string,"created_at":string,"spread":[...]}`.
+Seekr stores the first spelling and UTC creation timestamp in
+`pinned_topics.json` in the local state directory. Adding or removing a query
+trims surrounding whitespace and compares Unicode case-insensitively.
+Queries outside 1–200 characters after trimming receive `400 invalid_request`.
+The 51st distinct topic receives `409 pins_limit`. GET and POST compute the
+current Appears-in groups with keyword search, without loading a model.
+POST saves the pin before looking up its spread. GET and POST return an empty
+spread if the index is missing, empty, busy, incompatible, or unreadable.
+All three methods enforce
+the shared Host, Origin, Sec-Fetch-Site, and X-Seekr-Token checks
+(`403 forbidden` on failure).
+
+The roots service returns `resolved_roots` in the same order as `roots`,
+expanding home directories and resolving symlinks for result path display.
+If a path cannot be resolved, its stored spelling occupies that position.
 
 `GET /api/roots` uses the shared `RootsView` shape. Its `to_dict()` always
 includes `daemon_restart_required` and `warning`; for GET those are the defaults
@@ -838,18 +858,19 @@ request bodies, document text, tracebacks, or the token.
 | 404 | `job_not_found` | Unknown, expired, or malformed job ID. `GET /api/jobs/{job_id}`. |
 | 405 | `method_not_allowed` | Wrong method, including `OPTIONS`; no CORS/preflight response. Every route. |
 | 409 | `busy` | A second engine operation is active, a root write conflicts with the engine lane, a read/purge cannot obtain its snapshot within the bounded wait, hybrid/vector search or similar is requested during a model download, or the service is shutting down (status, search, similar, root writes and job starts refuse new work once shutdown has begun). `GET /api/status`, `POST /api/search`, `POST /api/similar`, `POST /api/roots`, `POST /api/roots/remove`, `POST /api/model/check`, `POST /api/index`, `POST /api/reindex`, `POST /api/setup/download`, `GET /api/course`, `GET /api/topics`, `GET /api/preview`, `GET /api/preview/page`, `POST /api/open`. |
+| 409 | `pins_limit` | Adding a distinct topic would exceed the 50-pin limit. `POST /api/pins`. |
 | 409 | `stale_config` | Revision mismatch or an external edit was detected before replace. `POST /api/roots`, `POST /api/roots/remove`. |
 | 409 | `daemon_active` | A seekr daemon socket is live and a web index or folder removal was requested. `POST /api/index`, `POST /api/reindex`, `POST /api/roots/remove`. |
 | 409 | `incompatible_index` | Stored model/schema/quantization metadata is incompatible with the config. Local search, `POST /api/index`, `GET /api/course`, `GET /api/topics`, `GET /api/preview`, `GET /api/preview/page`, `POST /api/open`. |
 | 409 | `duplicate_root` | The canonical path already exists in roots. `POST /api/roots`. |
-| 409 | `config_invalid` | Config is malformed, unsupported, ambiguous, or unsafe to edit. `GET /api/roots`, `POST /api/roots`, `POST /api/roots/remove`, `GET /api/course`, `GET /api/topics`, `GET /api/preview`, `GET /api/preview/page`, `POST /api/open`, `POST /api/search`, `POST /api/model/check`, `POST /api/index`, `POST /api/reindex`, `POST /api/setup/download`. Status reports invalid config in its `200` body instead. |
+| 409 | `config_invalid` | Config is malformed, unsupported, ambiguous, or unsafe to edit. `GET /api/pins`, `POST /api/pins`, `GET /api/roots`, `POST /api/roots`, `POST /api/roots/remove`, `GET /api/course`, `GET /api/topics`, `GET /api/preview`, `GET /api/preview/page`, `POST /api/open`, `POST /api/search`, `POST /api/model/check`, `POST /api/index`, `POST /api/reindex`, `POST /api/setup/download`. Status reports invalid config in its `200` body instead. |
 | 413 | `payload_too_large` | Body exceeds 64 KiB. Body-taking routes. |
 | 415 | `unsupported_media_type` | Wrong Content-Type, unsupported charset, or chunked transfer encoding. Body-taking routes. |
 | 500 | `internal_error` | Unexpected server failure or opener launch failure with no safe-specific code. Every route. |
 | 500 | `config_write_failed` | Validated config could not be written/replaced. `POST /api/roots`, `POST /api/roots/remove`. |
 | 503 | `index_unavailable` | Index inspection reports `error` (corrupt/unreadable database). Status still returns `200` with `index.state = "error"`. `POST /api/search`, `POST /api/index`, `GET /api/course`, `GET /api/topics`, `GET /api/preview`, `GET /api/preview/page`, `POST /api/open`. |
 | 503 | `model_unavailable` | Hybrid/vector search or index requested while the model is known unavailable. `POST /api/search`, `POST /api/index`, `POST /api/reindex`. |
-| 503 | `daemon_failure` | A reachable daemon failed a search/protocol interaction; do not hide it with a cold local retry. `POST /api/search`. |
+| 503 | `daemon_failure` | A reachable daemon failed a search/protocol interaction; do not hide it with a cold local retry. `POST /api/search`, `GET /api/pins`, `POST /api/pins`. |
 
 Error precedence: Host (403); route existence (404, except `OPTIONS`, which is
 405 before routing and before token/fetch checks); known-route method (405);

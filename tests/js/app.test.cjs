@@ -105,7 +105,7 @@ function document() {
   return doc;
 }
 
-async function boot({quick = false, native = false, rejectSettings = false, search = null, narrow = false, openFails = false} = {}) {
+async function boot({roots = {roots:["/synthetic"]}, pins = [], quick = false, native = false, rejectSettings = false, search = null, narrow = false, openFails = false} = {}) {
   const doc = document(), calls = [], invokes = [], timers = new Map(), listeners = {};
   let nextTimer = 0;
   const status = {
@@ -147,7 +147,18 @@ async function boot({quick = false, native = false, rejectSettings = false, sear
     let data, code = 200;
     if (url === "/api/session") data = {token:"synthetic-session-token", limits:{}};
     else if (url === "/api/status") data = status;
-    else if (url === "/api/roots") data = {roots:["/synthetic"], config_path:"/synthetic/config.toml", revision:"r"};
+    else if (url === "/api/roots") data = {...roots, config_path:"/synthetic/config.toml", revision:"r"};
+    else if (url === "/api/pins") {
+      if (init.method === "GET") data = {pins};
+      else if (init.method === "POST") {
+        const pin = {query:JSON.parse(init.body).query, created_at:"now", spread:[{module:"math", week:2}]};
+        pins.push(pin);
+        data = {pin, created:true}; code = 201;
+      } else {
+        pins = pins.filter(pin => pin.query !== JSON.parse(init.body).query);
+        data = {removed:true};
+      }
+    }
     else if (url === "/api/course") data = {modules:[{name:"logic", display:"logic", weeks:[1], files:3}]};
     else if (url === "/api/search") data = search ? await search(JSON.parse(init.body)) : {hits:[hit], took_ms:2, spread:[]};
     else if (url.startsWith("/api/preview?")) data = {chunk:7, ...hit, text:"alpha full passage", page_image:false};
@@ -160,7 +171,7 @@ async function boot({quick = false, native = false, rejectSettings = false, sear
       data = {opened:true};
     }
     else throw Error("Unexpected request " + url);
-    return {ok:code === 200, status:code, headers:{get:() => "application/json"},
+    return {ok:code >= 200 && code < 300, status:code, headers:{get:() => "application/json"},
       text:async () => JSON.stringify(data), json:async () => data};
   };
   vm.runInNewContext(fs.readFileSync(path.join(assets, "app.js"), "utf8"), {
@@ -667,3 +678,98 @@ test("changing a control after clearing the query drops the obsolete pending sea
   assert.equal(app.doc.getElementById("results").getAttribute("aria-busy"), "false");
   assert.equal(app.doc.getElementById("search-submit").textContent, "Search");
 });
+
+test("pin topic, search it and remove it", async () => {
+  const app = await boot(), query = app.doc.getElementById("query");
+  query.value = "<b>entropy</b>";
+  await app.doc.getElementById("pin-topic").fire("click");
+  await app.settle();
+  const list = app.doc.getElementById("pin-list");
+  assert.match(list.textContent, /Appears in/i);
+  assert.match(list.textContent, /math.*Week 2/);
+  const topic = buttonsIn(list).find(node => node.textContent === query.value);
+  query.value = "";
+  await topic.fire("click");
+  await app.settle();
+  assert.equal(searchBodies(app).at(-1).query, "<b>entropy</b>");
+  await buttonsIn(list).find(node => /remove.*entropy/i.test(node.getAttribute("aria-label"))).fire("click");
+  await app.settle();
+  assert.doesNotMatch(list.textContent, /entropy/);
+  assert.ok(app.calls.some(call => call.url === "/api/pins" && call.init.method === "DELETE"));
+  const quick = await boot({quick:true});
+  assert.ok(!quick.calls.some(call => call.url === "/api/pins"));
+});
+
+test("canonical roots shorten symlink and home paths", async () => {
+  for (const [root, actual] of [["/tmp/notes","/private/tmp/notes"], ["~/notes","/Users/test/notes"]]) {
+    const app = await boot({roots:{roots:[root], resolved_roots:[actual]},
+      search:() => ({hits:[{...app.hit, path:actual + "/week1/a.md"}]})});
+    await searchFor(app, "alpha");
+    assert.equal(app.doc.querySelector(".hit-path").textContent, "week1/a.md");
+  }
+});
+
+test("quick exact retry recovers on zero hits and on editing", async () => {
+  const app = await boot({quick:true, search:body => ({hits:body.mode === "keyword" ? [] :
+    [hitNamed("plain.md", {highlights:[]})]})});
+  const holder = app.doc.getElementById("results-state");
+  await quickType(app, "zebra");
+  for (const recovery of ["button","input"]) {
+    await holder.querySelector(".low-confidence-retry").fire("click");
+    await app.settle();
+    assert.doesNotMatch(holder.textContent, /Clear filters/);
+    if (recovery === "button") await buttonsIn(holder).find(b => b.textContent === "Back to smart search").fire("click");
+    else await quickType(app, "tiger");
+    await app.settle();
+    const body = searchBodies(app).at(-1);
+    assert.deepEqual([body.mode, body.k, body.per_file], ["hybrid",8,1]);
+  }
+});
+
+test("spread chip announces the matching displayed slice", async () => {
+  const app = await boot({search:() => ({hits:[app.hit],
+    spread:[{module:"logic", week:1, chunk_ids:[7,42,43]}]})});
+  await searchFor(app, "alpha");
+  assert.match(app.doc.querySelector(".spread-chip").getAttribute("aria-label"), /1 passage$/);
+});
+
+test("expanded pinned topics refresh as indexed weeks change and stop after the last removal", async () => {
+  const pins = [];
+  const app = await boot({pins});
+  app.doc.getElementById("query").value = "entropy";
+  await app.doc.getElementById("pin-topic").fire("click");
+  pins[0].spread.push({module:"math",week:3});
+  for (const callback of [...app.timers.values()]) await callback();
+  const list = app.doc.getElementById("pin-list");
+  assert.match(list.textContent, /Week 3/);
+  await buttonsIn(list).find(node => node.textContent === "Remove").fire("click");
+  assert.equal(app.timers.size, 0);
+});
+
+test("removing a focused pin moves focus to the next topic or the pin control", async () => {
+  const pins = ["alpha", "beta", "gamma"].map(query => ({query, spread:[]}));
+  const app = await boot({pins});
+  const list = app.doc.getElementById("pin-list");
+  app.doc.getElementById("pinned-topics").open = true;
+  for (const [query, next] of [["beta", "gamma"], ["gamma", "alpha"], ["alpha", null]]) {
+    const remove = buttonsIn(list).find(b => b.getAttribute("aria-label") === "Remove " + query);
+    remove.focus();
+    await remove.fire("click");
+    const target = next ? buttonsIn(list).find(b => b.textContent === next) : app.doc.getElementById("pin-topic");
+    assert.ok(app.doc.activeElement === target, "focus after removing " + query);
+  }
+});
+
+for (const action of ["editing the query", "submitting a search"]) {
+  test(action + " clears an earlier pin error", async () => {
+    const app = await boot(), query = app.doc.getElementById("query");
+    const feedback = app.doc.getElementById("pin-feedback");
+    await app.doc.getElementById("pin-topic").fire("click");
+    assert.ok(!feedback.hidden && feedback.textContent);
+    query.value = "valid topic";
+    if (action === "editing the query") await query.fire("input");
+    else await searchFor(app, query.value);
+    assert.equal(feedback.textContent, "");
+    assert.ok(feedback.hidden);
+  });
+}

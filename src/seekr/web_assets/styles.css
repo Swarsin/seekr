@@ -1608,6 +1608,8 @@ select:disabled {
    two-line rows, so four to five results fit a 640x420 window. */
 .quick-mode .view-heading,
 .quick-mode #search-submit,
+.quick-mode #pin-topic,
+.quick-mode #pinned-topics,
 .quick-mode #query-hint,
 .quick-mode .results-meta { display: none; }
 .quick-mode .layout { padding: 0; }
@@ -1678,3 +1680,9 @@ select:disabled {
     --caution: #f1d28d; --caution-wash: #3b321e;
   }
 }
+
+#pinned-topics { margin-block: var(--space-3); }
+#pinned-topics summary { cursor: pointer; }
+#pin-list { padding: 0; list-style: none; }
+#pin-list li { display: flex; flex-wrap: wrap; gap: var(--space-2); align-items: center; }
+#pin-list .pin-query { overflow-wrap: anywhere; }

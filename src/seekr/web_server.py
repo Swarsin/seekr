@@ -33,6 +33,7 @@ from .web_contract import (
     ASSET_ALLOWLIST,
     ASSET_MIME_TYPES,
     LIMITS,
+    PIN_QUERY_CHARS,
     TOPICS_TOP_K_DEFAULT,
     TOPICS_TOP_K_MAX,
     TOPICS_TOP_K_MIN,
@@ -110,6 +111,7 @@ _ASSET_ROUTES: dict[str, tuple[str, str]] = {
 
 #: Exact request-target -> (route name, allowed methods).
 _API_ROUTES: dict[str, tuple[str, frozenset[str]]] = {
+    "/api/pins": ("pins", frozenset({_GET_METHOD, _POST_METHOD, "DELETE"})),
     "/api/session": ("session", frozenset({_GET_METHOD})),
     "/api/status": ("status", frozenset({_GET_METHOD})),
     "/api/roots": ("roots", frozenset({_GET_METHOD, _POST_METHOD})),
@@ -1184,6 +1186,22 @@ class WebRequestHandler(BaseHTTPRequestHandler):
             _validate_empty_body(body)
             self._send_json(200, backend.set_watch_paused(name == "watch_pause"))
             return route_label, 200
+        if name == "pins":
+            if self.command == _GET_METHOD:
+                self._send_json(200, backend.pins())
+                return route_label, 200
+            assert body is not None
+            _reject_unknown_fields(body, {"query"})
+            query = _require_string(body, "query").strip()
+            if not 1 <= len(query) <= PIN_QUERY_CHARS:
+                raise _invalid(f"query must contain 1 to {PIN_QUERY_CHARS} characters", field="query")
+            if self.command == "DELETE":
+                self._send_json(200, {"removed": backend.remove_pin(query)})
+                return route_label, 200
+            result = backend.add_pin(query)
+            status = 201 if result["created"] else 200
+            self._send_json(status, result)
+            return route_label, status
         if name == "roots":
             if self.command == _GET_METHOD:
                 self._send_json(200, backend.roots().to_dict())
@@ -1281,6 +1299,7 @@ def _route_label(name: str) -> str:
         "session": "/api/session",
         "status": "/api/status",
         "roots": "/api/roots",
+        "pins": "/api/pins",
         "roots_remove": "/api/roots/remove",
         "course": "/api/course",
         "topics": "/api/topics",
