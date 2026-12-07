@@ -9,7 +9,7 @@ import sqlite3
 import sys
 from collections.abc import Callable, Mapping
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, TextIO
+from typing import TYPE_CHECKING, Any, NoReturn, TextIO
 
 from . import __version__
 from .filters import VALID_KINDS
@@ -17,13 +17,20 @@ from .logging_config import log_event
 from .spread import SPREAD_CANDIDATES, compute_spread, spread_to_dict
 
 if TYPE_CHECKING:
+    from .config import Config
     from .models import Hit
 
-__all__ = ["McpServer"]
+__all__ = ["McpServer", "read_modules", "read_section"]
 
 _LOGGER = logging.getLogger(__name__)
 _DEFAULT_PROTOCOL_VERSION = "2024-11-05"
 _KIND_ENUM = sorted(VALID_KINDS)
+_MODULES_URI = "seekr://modules"
+_SECTION_CONTEXT_DEFAULT = 1
+_SECTION_CONTEXT_MAX = 5
+# Course module/week columns exist in the documents table from schema version 3.
+_MIN_SCHEMA_VERSION = 3
+_LOCATOR_HINT_LIMIT = 30
 
 _TOOLS: list[dict[str, Any]] = [
     {
@@ -112,6 +119,70 @@ _TOOLS: list[dict[str, Any]] = [
             "required": ["path"],
         },
     },
+    {
+        "name": "get_section",
+        "description": (
+            "Fetch the full stored text of a section of an indexed document "
+            "without re-reading or re-embedding the file. Locate the section "
+            "with the locator reported by search (e.g. 'p.4', 'slide 3', "
+            "'§Intro') or with chunk_index, and optionally include "
+            "neighbouring chunks for context."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "path": {
+                    "type": "string",
+                    "description": "Path of the indexed document, as reported by search.",
+                },
+                "locator": {
+                    "type": "string",
+                    "description": (
+                        "Exact chunk locator or a prefix ending at a section "
+                        "boundary, e.g. 'p.4' (matches 'p.4', not 'p.40'), "
+                        "'slide 3', or '§Intro' (also matches '§Intro > §Sub')."
+                    ),
+                },
+                "chunk_index": {
+                    "type": "integer",
+                    "minimum": 0,
+                    "description": "0-based position of the chunk within the document.",
+                },
+                "context_chunks": {
+                    "type": "integer",
+                    "minimum": 0,
+                    "maximum": 5,
+                    "default": 1,
+                    "description": (
+                        "Neighbouring chunks to include before and after the "
+                        "matched section (clamped to 0-5)."
+                    ),
+                },
+            },
+            "required": ["path"],
+        },
+    },
+    {
+        "name": "list_modules",
+        "description": (
+            "List the course modules present in the index with their document "
+            "counts, chunk counts and sorted weeks. Use the module and week "
+            "values to filter search, similar and get_section calls."
+        ),
+        "inputSchema": {"type": "object", "properties": {}},
+    },
+]
+
+_RESOURCES: list[dict[str, Any]] = [
+    {
+        "uri": _MODULES_URI,
+        "name": "Indexed course modules",
+        "mimeType": "application/json",
+        "description": (
+            "Modules present in the index with document counts, chunk counts "
+            "and sorted weeks; the same payload as the list_modules tool."
+        ),
+    }
 ]
 
 
@@ -125,6 +196,289 @@ def _default_similar(*args: Any, **kwargs: Any) -> list[Hit]:
     from .cli_search import get_similar_hits
 
     return get_similar_hits(*args, **kwargs)
+
+
+def _optional_index(value: object, name: str) -> int | None:
+    if value is None:
+        return None
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise TypeError(f"{name} must be a non-negative integer")
+    if value < 0:
+        raise ValueError(f"{name} must be a non-negative integer")
+    return value
+
+
+def _optional_context(value: object) -> int:
+    if value is None:
+        return _SECTION_CONTEXT_DEFAULT
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise TypeError("context_chunks must be an integer")
+    return max(0, min(_SECTION_CONTEXT_MAX, value))
+
+
+def _read_only_connection(db_path: Path) -> sqlite3.Connection:
+    """Open a read-only connection to the index database."""
+    try:
+        return sqlite3.connect(
+            f"{db_path.resolve().as_uri()}?mode=ro", uri=True, timeout=5.0
+        )
+    except sqlite3.Error as exc:
+        raise OSError(f"cannot open index database {db_path}: {exc}") from exc
+
+
+def _index_schema_version(conn: sqlite3.Connection) -> int:
+    """Validate the index metadata and return its schema version."""
+    from .store import validate_schema_version
+
+    try:
+        rows = dict(conn.execute("SELECT key, value FROM meta").fetchall())
+    except sqlite3.OperationalError as exc:
+        raise ValueError(
+            f"index database is missing its metadata table: {exc}; "
+            "run `seekr reindex` to rebuild it"
+        ) from exc
+    version = validate_schema_version(rows)
+    if version < _MIN_SCHEMA_VERSION:
+        raise ValueError(
+            f"index database uses schema version {version}, which predates course "
+            "module and week labels; run `seekr index` to upgrade it"
+        )
+    return version
+
+
+def _find_document(
+    conn: sqlite3.Connection, path: str
+) -> tuple[int, str, str, str | None, int | None] | None:
+    """Return ``(doc_id, path, kind, module, week)`` for an indexed *path*."""
+    candidates = [str(path)]
+    expanded = str(Path(path).expanduser())
+    if expanded not in candidates:
+        candidates.append(expanded)
+    resolved = str(Path(path).expanduser().resolve(strict=False))
+    if resolved not in candidates:
+        candidates.append(resolved)
+    placeholders = ", ".join("?" for _ in candidates)
+    sql = "SELECT id, path, kind, module, week FROM documents"
+    row = conn.execute(
+        f"{sql} WHERE path IN ({placeholders})", candidates
+    ).fetchone()
+    if row is None:
+        # Stored paths are resolved absolutes; ASCII-folded comparison as a
+        # last resort mirrors the store's case-insensitive path handling.
+        row = conn.execute(
+            f"{sql} WHERE path = ? COLLATE NOCASE", (resolved,)
+        ).fetchone()
+    if row is None:
+        return None
+    return (
+        int(row[0]),
+        str(row[1]),
+        str(row[2]),
+        str(row[3]) if row[3] is not None else None,
+        int(row[4]) if row[4] is not None else None,
+    )
+
+
+def _raise_not_indexed(path: str) -> NoReturn:
+    resolved = Path(path).expanduser().resolve(strict=False)
+    if resolved.is_file():
+        raise LookupError(
+            f"file exists but is not indexed: {path}; run `seekr index` and try again"
+        )
+    raise LookupError(
+        f"path is not indexed: {path}; use the `search` tool to find indexed "
+        "paths, or run `seekr index`"
+    )
+
+
+def _locator_prefix_match(locator: str, value: str) -> bool:
+    """Match *value* against *locator* as an exact or boundary-bounded prefix.
+
+    'p.4' matches 'p.4' but not 'p.40'; '§Intro' matches '§Intro' and the
+    nested '§Intro > §Basics' but not '§Introduction'.
+    """
+    if not locator.startswith(value):
+        return False
+    if len(locator) == len(value):
+        return True
+    return not (value[-1].isalnum() and locator[len(value)].isalnum())
+
+
+def _match_indices(locators: list[str], value: str) -> list[int]:
+    matched = [
+        index
+        for index, locator in enumerate(locators)
+        if _locator_prefix_match(locator, value)
+    ]
+    if matched:
+        return matched
+    folded = value.casefold()
+    return [
+        index
+        for index, locator in enumerate(locators)
+        if _locator_prefix_match(locator.casefold(), folded)
+    ]
+
+
+def _available_locators(locators: list[str]) -> str:
+    unique: list[str] = []
+    for locator in locators:
+        if locator not in unique:
+            unique.append(locator)
+    if not unique:
+        return "none"
+    shown = ", ".join(unique[:_LOCATOR_HINT_LIMIT])
+    hidden = len(unique) - _LOCATOR_HINT_LIMIT
+    if hidden > 0:
+        shown += f", ... and {hidden} more"
+    return shown
+
+
+def read_section(
+    path: str,
+    locator: str | None = None,
+    chunk_index: int | None = None,
+    context_chunks: int = _SECTION_CONTEXT_DEFAULT,
+    *,
+    cfg: Config | None = None,
+) -> dict[str, Any]:
+    """Return the stored chunks of one section of an indexed document.
+
+    The section's rows are read straight from the index database: no embedding
+    model is loaded and no network call is made.  ``locator`` matches chunks
+    whose locator equals it or extends it at a section boundary; a plain
+    ``chunk_index`` selects one chunk by its 0-based position in the document.
+    Matched chunks are returned together with up to ``context_chunks``
+    neighbours on each side.
+    """
+    from .config import load_config
+    from .lifecycle import lifecycle_lock
+
+    if locator is not None and chunk_index is not None:
+        raise ValueError("pass either 'locator' or 'chunk_index', not both")
+    if isinstance(chunk_index, bool) or (
+        chunk_index is not None and chunk_index < 0
+    ):
+        raise ValueError("chunk_index must be a non-negative integer")
+    context = max(0, min(_SECTION_CONTEXT_MAX, int(context_chunks)))
+
+    selected_cfg = cfg if cfg is not None else load_config()
+    db_path = Path(selected_cfg.db_path)
+    if not db_path.exists():
+        raise LookupError(f"no index found at {db_path}; run `seekr index` to build one")
+    with lifecycle_lock(db_path, shared=True):
+        conn = _read_only_connection(db_path)
+        try:
+            _index_schema_version(conn)
+            document = _find_document(conn, str(path))
+            if document is None:
+                _raise_not_indexed(str(path))
+            doc_id, doc_path, kind, module, week = document
+            rows = conn.execute(
+                "SELECT locator, text FROM chunks WHERE doc_id = ? ORDER BY id",
+                (doc_id,),
+            ).fetchall()
+        finally:
+            conn.close()
+
+    chunks = [(str(row[0]), str(row[1])) for row in rows]
+    total = len(chunks)
+    if locator is not None:
+        matched = _match_indices([item[0] for item in chunks], locator)
+        if not matched:
+            raise LookupError(
+                f"no chunk with locator {locator!r} in {doc_path}; "
+                f"available locators: {_available_locators([item[0] for item in chunks])}"
+            )
+    elif chunk_index is not None:
+        if chunk_index >= total:
+            valid = f"valid range 0-{total - 1}" if total else "no chunks"
+            raise LookupError(
+                f"chunk_index {chunk_index} is out of range: {doc_path} "
+                f"has {total} chunks ({valid})"
+            )
+        matched = [chunk_index]
+    else:
+        raise ValueError("pass a 'locator' or a 'chunk_index'")
+
+    selected = sorted(
+        {
+            index
+            for anchor in matched
+            for index in range(
+                max(0, anchor - context), min(total, anchor + context + 1)
+            )
+        }
+    )
+    return {
+        "path": doc_path,
+        "kind": kind,
+        "module": module,
+        "week": week,
+        "total_chunks": total,
+        "chunks": [
+            {
+                "path": doc_path,
+                "locator": chunks[index][0],
+                "module": module,
+                "week": week,
+                "kind": kind,
+                "text": chunks[index][1],
+                "chunk_index": index,
+            }
+            for index in selected
+        ],
+    }
+
+
+def read_modules(*, cfg: Config | None = None) -> dict[str, Any]:
+    """Return sorted modules with document counts, chunk counts and weeks.
+
+    Reads the index database directly (no embedding model, no network).  An
+    empty or missing index yields an empty module list, not an error.
+    """
+    from .config import load_config
+    from .lifecycle import lifecycle_lock
+
+    selected_cfg = cfg if cfg is not None else load_config()
+    db_path = Path(selected_cfg.db_path)
+    if not db_path.exists():
+        return {"modules": []}
+    with lifecycle_lock(db_path, shared=True):
+        conn = _read_only_connection(db_path)
+        try:
+            _index_schema_version(conn)
+            doc_rows = conn.execute(
+                "SELECT module, week, COUNT(*) FROM documents "
+                "WHERE module IS NOT NULL GROUP BY module, week"
+            ).fetchall()
+            chunk_rows = conn.execute(
+                "SELECT d.module, COUNT(c.id) FROM documents AS d "
+                "LEFT JOIN chunks AS c ON c.doc_id = d.id "
+                "WHERE d.module IS NOT NULL GROUP BY d.module"
+            ).fetchall()
+        finally:
+            conn.close()
+
+    weeks: dict[str, set[int]] = {}
+    documents: dict[str, int] = {}
+    for module, week, count in doc_rows:
+        name = str(module)
+        documents[name] = documents.get(name, 0) + int(count)
+        if week is not None:
+            weeks.setdefault(name, set()).add(int(week))
+    chunks: dict[str, int] = {str(module): int(count) for module, count in chunk_rows}
+    modules = [
+        {
+            "module": name,
+            "documents": count,
+            "chunks": chunks.get(name, 0),
+            "weeks": sorted(weeks.get(name, ())),
+        }
+        for name, count in documents.items()
+    ]
+    modules.sort(key=lambda item: (item["module"].casefold(), item["module"]))
+    return {"modules": modules}
 
 
 def _require_str(value: object, name: str) -> str:
@@ -193,10 +547,18 @@ class McpServer:
         *,
         search_fn: Callable[..., list[Hit]] | None = None,
         similar_fn: Callable[..., list[Hit]] | None = None,
+        get_section_fn: Callable[..., dict[str, Any]] | None = None,
+        list_modules_fn: Callable[[], dict[str, Any]] | None = None,
         version: str = __version__,
     ) -> None:
         self._search_fn = search_fn if search_fn is not None else _default_search
         self._similar_fn = similar_fn if similar_fn is not None else _default_similar
+        self._get_section_fn = (
+            get_section_fn if get_section_fn is not None else read_section
+        )
+        self._list_modules_fn = (
+            list_modules_fn if list_modules_fn is not None else read_modules
+        )
         self._version = version
 
     def handle_message(self, request: Mapping[str, Any]) -> dict[str, Any] | None:
@@ -237,7 +599,7 @@ class McpServer:
                 req_id,
                 {
                     "protocolVersion": protocol_version,
-                    "capabilities": {"tools": {}},
+                    "capabilities": {"tools": {}, "resources": {}},
                     "serverInfo": {"name": "seekr", "version": self._version},
                 },
             )
@@ -248,10 +610,62 @@ class McpServer:
         if method == "tools/list":
             return _jsonrpc_result(req_id, {"tools": _TOOLS})
 
+        if method == "resources/list":
+            return _jsonrpc_result(req_id, {"resources": _RESOURCES})
+
+        if method == "resources/read":
+            return self._handle_resource_read(req_id, params)
+
         if method == "tools/call":
             return _jsonrpc_result(req_id, self._handle_tool_call(params))
 
         return _jsonrpc_error(req_id, -32601, f"method not found: {method!r}")
+
+    def _handle_resource_read(
+        self, req_id: Any, params: Mapping[str, Any]
+    ) -> dict[str, Any]:
+        uri = params.get("uri")
+        if not isinstance(uri, str) or not uri:
+            return _jsonrpc_error(
+                req_id, -32602, "resources/read requires a 'uri' string"
+            )
+        if uri != _MODULES_URI:
+            return _jsonrpc_error(
+                req_id,
+                -32602,
+                f"unknown resource uri: {uri!r}; expected {_MODULES_URI!r}",
+            )
+        try:
+            payload = self._list_modules_fn()
+        except (
+            ValueError,
+            TypeError,
+            LookupError,
+            OSError,
+            RuntimeError,
+            sqlite3.Error,
+        ) as exc:
+            log_event(
+                _LOGGER,
+                logging.INFO,
+                "mcp.resource_error",
+                uri=uri,
+                error=str(exc),
+            )
+            return _jsonrpc_error(req_id, -32603, str(exc))
+        log_event(_LOGGER, logging.DEBUG, "mcp.resource_read", uri=uri)
+        return _jsonrpc_result(
+            req_id,
+            {
+                "contents": [
+                    {
+                        "uri": _MODULES_URI,
+                        "mimeType": "application/json",
+                        "text": json.dumps(payload, ensure_ascii=False, indent=2),
+                    }
+                ]
+            },
+        )
 
     def _handle_tool_call(self, params: Mapping[str, Any]) -> dict[str, Any]:
         tool_name = params.get("name")
@@ -315,7 +729,41 @@ class McpServer:
         if tool_name == "similar":
             hits = self._dispatch_similar(arguments)
             return [_hit_to_dict(hit) for hit in hits], len(hits)
-        raise LookupError(f"unknown tool: {tool_name!r}; expected 'search' or 'similar'")
+        if tool_name == "get_section":
+            return self._dispatch_get_section(arguments)
+        if tool_name == "list_modules":
+            return self._dispatch_list_modules(arguments)
+        raise LookupError(
+            f"unknown tool: {tool_name!r}; expected 'search', 'similar', "
+            "'get_section' or 'list_modules'"
+        )
+
+    def _dispatch_get_section(
+        self, arguments: Mapping[str, Any]
+    ) -> tuple[dict[str, Any], int]:
+        if "path" not in arguments:
+            raise ValueError("get_section requires a 'path' string")
+        path = _require_str(arguments.get("path"), "path")
+        if not path.strip():
+            raise ValueError("path must be a non-empty string")
+        locator = _optional_str(arguments.get("locator"), "locator")
+        if locator is not None and not locator.strip():
+            raise ValueError("locator must be a non-empty string")
+        chunk_index = _optional_index(arguments.get("chunk_index"), "chunk_index")
+        context = _optional_context(arguments.get("context_chunks"))
+        if locator is None and chunk_index is None:
+            raise ValueError("get_section requires a 'locator' or a 'chunk_index'")
+        if locator is not None and chunk_index is not None:
+            raise ValueError("pass either 'locator' or 'chunk_index', not both")
+        payload = self._get_section_fn(path, locator, chunk_index, context)
+        return payload, len(payload.get("chunks", ()))
+
+    def _dispatch_list_modules(
+        self, arguments: Mapping[str, Any]
+    ) -> tuple[dict[str, Any], int]:
+        del arguments  # the tool takes no arguments
+        payload = self._list_modules_fn()
+        return payload, len(payload.get("modules", ()))
 
     def _dispatch_search(self, arguments: Mapping[str, Any]) -> tuple[Any, int]:
         if "query" not in arguments:

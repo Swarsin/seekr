@@ -10,16 +10,19 @@ import sqlite3
 import subprocess
 import sys
 import unittest
+from collections.abc import Iterator
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
+from unittest import mock
 
 from _platform import short_tempdir
 from seekr.config import Config
 from seekr.embed import FakeEmbedder
 from seekr.indexer import Indexer
-from seekr.mcp_server import McpServer
-from seekr.models import Hit, HitExplain
-from seekr.store import Store
+from seekr.mcp_server import McpServer, read_modules, read_section
+from seekr.models import ChunkSpec, Hit, HitExplain, text_sha
+from seekr.store import Store, StoredChunk
 
 _HAS_NUMPY = importlib.util.find_spec("numpy") is not None
 _HAS_SQLITE_VEC = importlib.util.find_spec("sqlite_vec") is not None
@@ -36,6 +39,29 @@ def _has_fts5() -> bool:
 
 
 _NEEDS_REAL_SUBPROCESS = _HAS_NUMPY and _HAS_SQLITE_VEC and _HAS_TYPER and _has_fts5()
+
+
+@contextmanager
+def _fake_vector_backend() -> Iterator[None]:
+    """Replace the sqlite-vec backend so index fixtures need no vector package."""
+
+    def create_table(conn: sqlite3.Connection, dim: int) -> None:
+        conn.execute(
+            "CREATE TABLE IF NOT EXISTS chunks_vec ("
+            "rowid INTEGER PRIMARY KEY, embedding BLOB NOT NULL)"
+        )
+
+    def serialize(vector: object) -> bytes:
+        if isinstance(vector, (bytes, bytearray)):
+            return bytes(vector)
+        return vector.tobytes()  # type: ignore[attr-defined]
+
+    with (
+        mock.patch("seekr.store._load_vector_extension", lambda conn: None),
+        mock.patch("seekr.store._create_vector_table", create_table),
+        mock.patch("seekr.store._serialize_vector", serialize),
+    ):
+        yield
 
 
 class McpProtocolTests(unittest.TestCase):
@@ -155,7 +181,10 @@ class McpProtocolTests(unittest.TestCase):
         self.assertEqual(responses[1], {"jsonrpc": "2.0", "id": 2, "result": {}})
 
         tools_res = responses[2]["result"]["tools"]
-        self.assertEqual([t["name"] for t in tools_res], ["search", "similar"])
+        self.assertEqual(
+            [t["name"] for t in tools_res],
+            ["search", "similar", "get_section", "list_modules"],
+        )
         self.assertEqual(tools_res[0]["inputSchema"]["required"], ["query"])
 
         search_res = responses[3]["result"]
@@ -544,3 +573,798 @@ class McpModuleWeekTests(unittest.TestCase):
         )
         assert bad_resp is not None
         self.assertTrue(bad_resp["result"]["isError"])
+
+
+class _SectionIndexTestCase(unittest.TestCase):
+    """Shared fixture: a real index with hand-crafted documents and chunks."""
+
+    def setUp(self) -> None:
+        self._tmp = short_tempdir("seekr-mcp-section-")
+        self.addCleanup(self._tmp.cleanup)
+        self.base = Path(self._tmp.name)
+        self.db_path = self.base / "index.db"
+        self._backend = _fake_vector_backend()
+        self._backend.__enter__()
+        self.addCleanup(self._backend.__exit__, None, None, None)
+        self.store = Store(self.db_path, "fake", 8)
+        self.addCleanup(self.store.close)
+        self.cfg = Config(roots=(self.base,), db_path=self.db_path, embed_model="fake")
+
+        self.pages_path = str((self.base / "ml" / "week4" / "book.pdf").resolve())
+        self.add_document(
+            self.pages_path,
+            [
+                ChunkSpec(text="cover page text", locator="p.1", loc_start=1.0),
+                ChunkSpec(text="page four first half", locator="p.4", loc_start=4.0),
+                ChunkSpec(text="page four second half", locator="p.4", loc_start=4.0),
+                ChunkSpec(text="page forty text", locator="p.40", loc_start=40.0),
+                ChunkSpec(text="page forty one text", locator="p.41", loc_start=41.0),
+            ],
+            kind="pdf",
+            module="ml",
+            week=4,
+        )
+        self.notes_path = str((self.base / "ml" / "week4" / "notes.md").resolve())
+        self.add_document(
+            self.notes_path,
+            [
+                ChunkSpec(text="intro text", locator="§Intro", loc_start=1.0),
+                ChunkSpec(text="basics text", locator="§Intro > §Basics", loc_start=3.0),
+                ChunkSpec(text="introduction text", locator="§Introduction", loc_start=5.0),
+                ChunkSpec(text="results text", locator="§Results", loc_start=7.0),
+            ],
+            kind="markdown",
+            module="ml",
+            week=4,
+        )
+
+    def add_document(
+        self,
+        path: str | Path,
+        specs: list[ChunkSpec],
+        *,
+        kind: str = "markdown",
+        module: str | None = None,
+        week: int | None = None,
+    ) -> int:
+        stored_path = str(Path(path).resolve())
+        doc_id = self.store.upsert_document(
+            stored_path, 1_000_000_000, 128, "deadbeef", kind, module=module, week=week
+        )
+        stored = [
+            StoredChunk(spec=spec, text_sha=text_sha(spec.text), vector=b"\x00" * 32)
+            for spec in specs
+        ]
+        self.store.replace_chunks(doc_id, stored)
+        return doc_id
+
+    def empty_index_cfg(self) -> Config:
+        db_path = self.base / "empty.db"
+        with _fake_vector_backend():
+            store = Store(db_path, "fake", 8)
+            store.close()
+        return Config(roots=(self.base,), db_path=db_path, embed_model="fake")
+
+
+@unittest.skipUnless(_has_fts5(), "FTS5 is required for the index fixtures")
+class McpGetSectionReaderTests(_SectionIndexTestCase):
+    def test_read_section_by_locator_returns_run_with_context(self) -> None:
+        payload = read_section(self.pages_path, locator="p.4", cfg=self.cfg)
+        self.assertEqual(payload["path"], self.pages_path)
+        self.assertEqual(payload["kind"], "pdf")
+        self.assertEqual(payload["module"], "ml")
+        self.assertEqual(payload["week"], 4)
+        self.assertEqual(payload["total_chunks"], 5)
+        self.assertEqual([c["chunk_index"] for c in payload["chunks"]], [0, 1, 2, 3])
+        self.assertEqual(
+            [c["locator"] for c in payload["chunks"]],
+            ["p.1", "p.4", "p.4", "p.40"],
+        )
+        self.assertEqual(
+            [c["text"] for c in payload["chunks"]],
+            [
+                "cover page text",
+                "page four first half",
+                "page four second half",
+                "page forty text",
+            ],
+        )
+        for chunk in payload["chunks"]:
+            self.assertEqual(
+                set(chunk),
+                {"path", "locator", "module", "week", "text", "chunk_index", "kind"},
+            )
+            self.assertEqual(chunk["path"], self.pages_path)
+            self.assertEqual(chunk["module"], "ml")
+            self.assertEqual(chunk["week"], 4)
+            self.assertEqual(chunk["kind"], "pdf")
+
+    def test_read_section_locator_without_context(self) -> None:
+        payload = read_section(
+            self.pages_path, locator="p.4", context_chunks=0, cfg=self.cfg
+        )
+        self.assertEqual([c["chunk_index"] for c in payload["chunks"]], [1, 2])
+
+    def test_read_section_page_prefix_does_not_match_longer_page(self) -> None:
+        payload = read_section(
+            self.pages_path, locator="p.40", context_chunks=0, cfg=self.cfg
+        )
+        self.assertEqual([c["chunk_index"] for c in payload["chunks"]], [3])
+        payload = read_section(self.pages_path, locator="p.4", context_chunks=0, cfg=self.cfg)
+        self.assertEqual([c["chunk_index"] for c in payload["chunks"]], [1, 2])
+
+    def test_read_section_heading_prefix_matches_nested_sections(self) -> None:
+        payload = read_section(
+            self.notes_path, locator="§Intro", context_chunks=0, cfg=self.cfg
+        )
+        self.assertEqual([c["chunk_index"] for c in payload["chunks"]], [0, 1])
+
+    def test_read_section_locator_case_fallback(self) -> None:
+        payload = read_section(
+            self.notes_path, locator="§intro", context_chunks=0, cfg=self.cfg
+        )
+        self.assertEqual([c["chunk_index"] for c in payload["chunks"]], [0, 1])
+        payload = read_section(self.pages_path, locator="P.4", context_chunks=0, cfg=self.cfg)
+        self.assertEqual([c["chunk_index"] for c in payload["chunks"]], [1, 2])
+
+    def test_read_section_by_chunk_index_with_context(self) -> None:
+        payload = read_section(self.pages_path, chunk_index=1, cfg=self.cfg)
+        self.assertEqual([c["chunk_index"] for c in payload["chunks"]], [0, 1, 2])
+        payload = read_section(
+            self.pages_path, chunk_index=1, context_chunks=0, cfg=self.cfg
+        )
+        self.assertEqual([c["chunk_index"] for c in payload["chunks"]], [1])
+        payload = read_section(
+            self.pages_path, chunk_index=1, context_chunks=99, cfg=self.cfg
+        )
+        self.assertEqual([c["chunk_index"] for c in payload["chunks"]], [0, 1, 2, 3, 4])
+        payload = read_section(
+            self.pages_path, chunk_index=1, context_chunks=-3, cfg=self.cfg
+        )
+        self.assertEqual([c["chunk_index"] for c in payload["chunks"]], [1])
+        payload = read_section(self.pages_path, chunk_index=4, cfg=self.cfg)
+        self.assertEqual([c["chunk_index"] for c in payload["chunks"]], [3, 4])
+
+    def test_read_section_chunk_index_out_of_range(self) -> None:
+        with self.assertRaises(LookupError) as ctx:
+            read_section(self.pages_path, chunk_index=5, cfg=self.cfg)
+        message = str(ctx.exception)
+        self.assertIn("out of range", message)
+        self.assertIn("5 chunks", message)
+        with self.assertRaises(LookupError):
+            read_section(self.pages_path, chunk_index=99, cfg=self.cfg)
+
+    def test_read_section_locator_not_found_lists_available(self) -> None:
+        with self.assertRaises(LookupError) as ctx:
+            read_section(self.pages_path, locator="p.99", cfg=self.cfg)
+        message = str(ctx.exception)
+        self.assertIn("p.99", message)
+        self.assertIn("available locators", message)
+        self.assertIn("p.1", message)
+        self.assertIn("p.40", message)
+        self.assertNotIn("§Intro", message)
+
+    def test_read_section_locator_error_caps_suggestions(self) -> None:
+        specs = [
+            ChunkSpec(text=f"page {i} text", locator=f"p.{i}", loc_start=float(i))
+            for i in range(1, 36)
+        ]
+        big_path = str((self.base / "big.pdf").resolve())
+        self.add_document(big_path, specs, kind="pdf")
+        with self.assertRaises(LookupError) as ctx:
+            read_section(big_path, locator="p.99", cfg=self.cfg)
+        message = str(ctx.exception)
+        self.assertIn("p.30", message)
+        self.assertIn("5 more", message)
+        self.assertNotIn("p.31", message)
+
+    def test_read_section_unindexed_paths(self) -> None:
+        with self.assertRaises(LookupError) as ctx:
+            read_section(str(self.base / "missing.md"), locator="p.1", cfg=self.cfg)
+        message = str(ctx.exception)
+        self.assertIn("path is not indexed", message)
+        self.assertIn("search", message)
+
+        unindexed = self.base / "unindexed.md"
+        unindexed.write_text("on disk but never indexed\n", encoding="utf-8")
+        with self.assertRaises(LookupError) as ctx:
+            read_section(str(unindexed.resolve()), locator="p.1", cfg=self.cfg)
+        message = str(ctx.exception)
+        self.assertIn("is not indexed", message)
+        self.assertIn("seekr index", message)
+
+    def test_read_section_resolves_relative_paths(self) -> None:
+        cwd = os.getcwd()
+        os.chdir(self.base)
+        try:
+            payload = read_section(
+                "ml/week4/book.pdf", locator="p.4", context_chunks=0, cfg=self.cfg
+            )
+        finally:
+            os.chdir(cwd)
+        self.assertEqual(payload["path"], self.pages_path)
+        self.assertEqual([c["chunk_index"] for c in payload["chunks"]], [1, 2])
+
+    def test_read_section_on_empty_index(self) -> None:
+        cfg = self.empty_index_cfg()
+        with self.assertRaises(LookupError) as ctx:
+            read_section(str(self.base / "anything.md"), locator="p.1", cfg=cfg)
+        self.assertIn("path is not indexed", str(ctx.exception))
+
+    def test_read_section_without_index_file(self) -> None:
+        cfg = Config(
+            roots=(self.base,),
+            db_path=self.base / "absent.db",
+            embed_model="fake",
+        )
+        with self.assertRaises(LookupError) as ctx:
+            read_section(str(self.base / "anything.md"), locator="p.1", cfg=cfg)
+        self.assertIn("no index found", str(ctx.exception))
+
+    def test_read_section_rejects_pre_course_schema(self) -> None:
+        self.store.set_meta_value("schema_version", "2")
+        with self.assertRaises(ValueError) as ctx:
+            read_section(self.pages_path, locator="p.4", cfg=self.cfg)
+        self.assertIn("schema version", str(ctx.exception))
+        with self.assertRaises(ValueError) as ctx:
+            read_modules(cfg=self.cfg)
+        self.assertIn("schema version", str(ctx.exception))
+
+
+@unittest.skipUnless(_has_fts5(), "FTS5 is required for the index fixtures")
+class McpListModulesReaderTests(_SectionIndexTestCase):
+    def setUp(self) -> None:
+        super().setUp()
+        self.add_document(
+            self.base / "ml" / "week2" / "handout.pdf",
+            [
+                ChunkSpec(text="handout page one", locator="p.1", loc_start=1.0),
+                ChunkSpec(text="handout page two", locator="p.2", loc_start=2.0),
+            ],
+            kind="pdf",
+            module="ml",
+            week=2,
+        )
+        self.add_document(
+            self.base / "ml" / "extra.md",
+            [ChunkSpec(text="extra ml notes", locator="§Notes", loc_start=1.0)],
+            module="ml",
+        )
+        self.add_document(
+            self.base / "stats" / "week1" / "basics.md",
+            [ChunkSpec(text="basic statistics notes", locator="§Basics", loc_start=1.0)],
+            module="stats",
+            week=1,
+        )
+        self.add_document(
+            self.base / "Zebra" / "week10" / "stripes.md",
+            [ChunkSpec(text="zebra stripes notes", locator="§Stripes", loc_start=1.0)],
+            module="Zebra",
+            week=10,
+        )
+        self.add_document(
+            self.base / "loose.md",
+            [
+                ChunkSpec(text="loose one", locator="¶0", loc_start=0.0),
+                ChunkSpec(text="loose two", locator="¶0", loc_start=0.0),
+                ChunkSpec(text="loose three", locator="¶0", loc_start=0.0),
+            ],
+        )
+
+    def test_read_modules_counts_and_sorting(self) -> None:
+        payload = read_modules(cfg=self.cfg)
+        self.assertEqual(
+            [m["module"] for m in payload["modules"]], ["ml", "stats", "Zebra"]
+        )
+        ml = payload["modules"][0]
+        self.assertEqual(ml["documents"], 4)
+        self.assertEqual(ml["chunks"], 5 + 4 + 2 + 1)
+        self.assertEqual(ml["weeks"], [2, 4])
+        stats = payload["modules"][1]
+        self.assertEqual(stats["documents"], 1)
+        self.assertEqual(stats["chunks"], 1)
+        self.assertEqual(stats["weeks"], [1])
+        zebra = payload["modules"][2]
+        self.assertEqual(zebra["documents"], 1)
+        self.assertEqual(zebra["chunks"], 1)
+        self.assertEqual(zebra["weeks"], [10])
+        for module in payload["modules"]:
+            self.assertEqual(set(module), {"module", "documents", "chunks", "weeks"})
+
+    def test_read_modules_on_empty_index(self) -> None:
+        self.assertEqual(read_modules(cfg=self.empty_index_cfg()), {"modules": []})
+
+    def test_read_modules_without_index_file(self) -> None:
+        cfg = Config(
+            roots=(self.base,),
+            db_path=self.base / "absent.db",
+            embed_model="fake",
+        )
+        self.assertEqual(read_modules(cfg=cfg), {"modules": []})
+
+
+class McpSectionToolDispatchTests(unittest.TestCase):
+    @staticmethod
+    def _call(server: McpServer, arguments: dict[str, Any], *, name: str = "get_section"):
+        return server.handle_message(
+            {
+                "jsonrpc": "2.0",
+                "id": 21,
+                "method": "tools/call",
+                "params": {"name": name, "arguments": arguments},
+            }
+        )
+
+    def test_get_section_dispatch_returns_reader_payload(self) -> None:
+        calls: list[tuple[Any, ...]] = []
+
+        def fake_section(
+            path: str,
+            locator: str | None = None,
+            chunk_index: int | None = None,
+            context_chunks: int = 1,
+        ) -> dict[str, Any]:
+            calls.append((path, locator, chunk_index, context_chunks))
+            return {"path": path, "chunks": [{"chunk_index": 0, "text": "alpha"}]}
+
+        server = McpServer(get_section_fn=fake_section)
+        resp = self._call(server, {"path": "/course/book.pdf", "locator": "p.4"})
+        assert resp is not None
+        self.assertFalse(resp["result"]["isError"], resp)
+        payload = json.loads(resp["result"]["content"][0]["text"])
+        self.assertEqual(payload["path"], "/course/book.pdf")
+        self.assertEqual(
+            calls, [("/course/book.pdf", "p.4", None, 1)]
+        )
+
+    def test_get_section_context_chunks_clamped(self) -> None:
+        calls: list[tuple[Any, ...]] = []
+
+        def fake_section(
+            path: str,
+            locator: str | None = None,
+            chunk_index: int | None = None,
+            context_chunks: int = 1,
+        ) -> dict[str, Any]:
+            calls.append((path, locator, chunk_index, context_chunks))
+            return {"path": path, "chunks": []}
+
+        server = McpServer(get_section_fn=fake_section)
+        for context, expected in ((None, 1), (0, 0), (2, 2), (99, 5), (-3, 0)):
+            arguments: dict[str, Any] = {"path": "/doc", "chunk_index": 0}
+            if context is not None:
+                arguments["context_chunks"] = context
+            resp = self._call(server, arguments)
+            assert resp is not None
+            self.assertFalse(resp["result"]["isError"], resp)
+        self.assertEqual([call[3] for call in calls], [1, 0, 2, 5, 0])
+
+    def test_get_section_argument_validation(self) -> None:
+        server = McpServer(
+            get_section_fn=lambda path, locator=None, chunk_index=None, context_chunks=1: {
+                "chunks": []
+            }
+        )
+        cases: list[tuple[dict[str, Any], str]] = [
+            ({}, "path"),
+            ({"path": ""}, "path"),
+            ({"path": 42, "chunk_index": 0}, "path"),
+            ({"path": "/d"}, "locator"),
+            ({"path": "/d", "locator": "p.1", "chunk_index": 0}, "either"),
+            ({"path": "/d", "chunk_index": "3"}, "chunk_index"),
+            ({"path": "/d", "chunk_index": True}, "chunk_index"),
+            ({"path": "/d", "chunk_index": -1}, "chunk_index"),
+            ({"path": "/d", "chunk_index": 1.5}, "chunk_index"),
+            ({"path": "/d", "locator": 7}, "locator"),
+            ({"path": "/d", "chunk_index": 0, "context_chunks": "1"}, "context_chunks"),
+            ({"path": "/d", "chunk_index": 0, "context_chunks": True}, "context_chunks"),
+            ({"path": "/d", "chunk_index": 0, "context_chunks": 1.5}, "context_chunks"),
+        ]
+        for arguments, fragment in cases:
+            resp = self._call(server, arguments)
+            assert resp is not None
+            self.assertTrue(resp["result"]["isError"], arguments)
+            self.assertIn(fragment, resp["result"]["content"][0]["text"], arguments)
+
+    def test_get_section_reader_errors_are_isError(self) -> None:
+        def boom(
+            path: str,
+            locator: str | None = None,
+            chunk_index: int | None = None,
+            context_chunks: int = 1,
+        ) -> dict[str, Any]:
+            raise LookupError("path is not indexed: /nope.md")
+
+        server = McpServer(get_section_fn=boom)
+        resp = self._call(server, {"path": "/nope.md", "chunk_index": 0})
+        assert resp is not None
+        self.assertTrue(resp["result"]["isError"])
+        self.assertEqual(
+            resp["result"]["content"][0]["text"], "path is not indexed: /nope.md"
+        )
+
+    def test_list_modules_dispatch(self) -> None:
+        calls: list[bool] = []
+
+        def fake_modules() -> dict[str, Any]:
+            calls.append(True)
+            return {
+                "modules": [{"module": "ml", "documents": 1, "chunks": 2, "weeks": [4]}]
+            }
+
+        server = McpServer(list_modules_fn=fake_modules)
+        resp = self._call(server, {}, name="list_modules")
+        assert resp is not None
+        self.assertFalse(resp["result"]["isError"], resp)
+        payload = json.loads(resp["result"]["content"][0]["text"])
+        self.assertEqual(
+            payload,
+            {"modules": [{"module": "ml", "documents": 1, "chunks": 2, "weeks": [4]}]},
+        )
+        self.assertEqual(calls, [True])
+
+    def test_unknown_tool_message_names_every_tool(self) -> None:
+        server = McpServer()
+        resp = self._call(server, {}, name="bogus")
+        assert resp is not None
+        self.assertTrue(resp["result"]["isError"])
+        text = resp["result"]["content"][0]["text"]
+        for name in ("search", "similar", "get_section", "list_modules"):
+            self.assertIn(name, text)
+
+    def test_tools_list_advertises_get_section_and_list_modules(self) -> None:
+        server = McpServer()
+        response = server.handle_message({"jsonrpc": "2.0", "id": 1, "method": "tools/list"})
+        assert response is not None
+        tools = {tool["name"]: tool for tool in response["result"]["tools"]}
+        self.assertEqual(set(tools), {"search", "similar", "get_section", "list_modules"})
+        section = tools["get_section"]["inputSchema"]
+        self.assertEqual(section["required"], ["path"])
+        props = section["properties"]
+        self.assertEqual(set(props), {"path", "locator", "chunk_index", "context_chunks"})
+        self.assertEqual(props["path"]["type"], "string")
+        self.assertEqual(props["locator"]["type"], "string")
+        self.assertEqual(props["chunk_index"]["type"], "integer")
+        self.assertEqual(props["chunk_index"]["minimum"], 0)
+        self.assertEqual(props["context_chunks"]["type"], "integer")
+        self.assertEqual(props["context_chunks"]["minimum"], 0)
+        self.assertEqual(props["context_chunks"]["maximum"], 5)
+        self.assertEqual(props["context_chunks"]["default"], 1)
+        modules_tool = tools["list_modules"]["inputSchema"]
+        self.assertEqual(modules_tool["type"], "object")
+        self.assertEqual(modules_tool["properties"], {})
+        self.assertEqual(modules_tool.get("required", []), [])
+
+
+class McpResourcesTests(unittest.TestCase):
+    def test_initialize_advertises_resources_capability(self) -> None:
+        server = McpServer()
+        resp = server.handle_message({"jsonrpc": "2.0", "id": 1, "method": "initialize"})
+        assert resp is not None
+        self.assertEqual(
+            resp["result"]["capabilities"], {"tools": {}, "resources": {}}
+        )
+
+    def test_resources_list_advertises_modules_uri(self) -> None:
+        server = McpServer()
+        resp = server.handle_message({"jsonrpc": "2.0", "id": 2, "method": "resources/list"})
+        assert resp is not None
+        resources = resp["result"]["resources"]
+        self.assertEqual(len(resources), 1)
+        resource = resources[0]
+        self.assertEqual(resource["uri"], "seekr://modules")
+        self.assertEqual(resource["mimeType"], "application/json")
+        self.assertTrue(resource["name"])
+        self.assertTrue(resource["description"])
+
+    def test_resources_read_modules_returns_payload(self) -> None:
+        payload = {
+            "modules": [{"module": "ml", "documents": 1, "chunks": 2, "weeks": [4]}]
+        }
+        server = McpServer(list_modules_fn=lambda: payload)
+        resp = server.handle_message(
+            {
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "resources/read",
+                "params": {"uri": "seekr://modules"},
+            }
+        )
+        assert resp is not None
+        contents = resp["result"]["contents"]
+        self.assertEqual(len(contents), 1)
+        self.assertEqual(contents[0]["uri"], "seekr://modules")
+        self.assertEqual(contents[0]["mimeType"], "application/json")
+        self.assertEqual(json.loads(contents[0]["text"]), payload)
+
+    def test_resources_read_unknown_uri_is_error(self) -> None:
+        server = McpServer()
+        resp = server.handle_message(
+            {
+                "jsonrpc": "2.0",
+                "id": 4,
+                "method": "resources/read",
+                "params": {"uri": "seekr://nope"},
+            }
+        )
+        assert resp is not None
+        self.assertEqual(resp["error"]["code"], -32602)
+        self.assertIn("seekr://nope", resp["error"]["message"])
+
+    def test_resources_read_requires_string_uri(self) -> None:
+        server = McpServer()
+        for params in ({}, {"uri": 42}):
+            resp = server.handle_message(
+                {"jsonrpc": "2.0", "id": 5, "method": "resources/read", "params": params}
+            )
+            assert resp is not None
+            self.assertEqual(resp["error"]["code"], -32602)
+
+    def test_resources_read_reader_error_is_jsonrpc_error(self) -> None:
+        def boom() -> dict[str, Any]:
+            raise ValueError("no index found at /missing/index.db")
+
+        server = McpServer(list_modules_fn=boom)
+        resp = server.handle_message(
+            {
+                "jsonrpc": "2.0",
+                "id": 6,
+                "method": "resources/read",
+                "params": {"uri": "seekr://modules"},
+            }
+        )
+        assert resp is not None
+        self.assertEqual(resp["error"]["code"], -32603)
+        self.assertIn("no index found", resp["error"]["message"])
+        # The server keeps serving after a failed resource read.
+        ping = server.handle_message({"jsonrpc": "2.0", "id": 7, "method": "ping"})
+        assert ping is not None
+        self.assertEqual(ping["result"], {})
+
+
+def _build_course_index(base: Path) -> tuple[Path, Path]:
+    """Index a small course-shaped tree: two modules plus an unlabeled file."""
+    root = base / "repo"
+    (root / "ml" / "week4").mkdir(parents=True)
+    (root / "ml" / "week2").mkdir(parents=True)
+    (root / "stats" / "week1").mkdir(parents=True)
+    trees = root / "ml" / "week4" / "trees.md"
+    trees.write_text(
+        "# Trees\n\n"
+        + " ".join(f"treesword{i:03d}" for i in range(400))
+        + "\n\n# Pruning\n\npruning notes about trees.\n",
+        encoding="utf-8",
+    )
+    (root / "ml" / "week2" / "intro.md").write_text(
+        "# Intro\n\nintroductory zirconium notes.\n", encoding="utf-8"
+    )
+    (root / "stats" / "week1" / "basics.md").write_text(
+        "# Basics\n\nbasic statistics notes.\n", encoding="utf-8"
+    )
+    (root / "readme.md").write_text("# Readme\n\nunlabeled repository readme.\n", encoding="utf-8")
+    db_path = base / "index.db"
+    cfg = Config(roots=(root,), db_path=db_path, embed_model="fake")
+    store = Store(db_path, "fake", 8, vector_quant="int8")
+    try:
+        Indexer(store, FakeEmbedder(dim=8), cfg).sync([root])
+    finally:
+        store.close()
+    return root, db_path
+
+
+def _mcp_subprocess_env(base: Path, db_path: Path, root: Path) -> dict[str, str]:
+    src = Path(__file__).resolve().parents[1] / "src"
+    cfg_dir = base / "config" / "seekr"
+    cfg_dir.mkdir(parents=True, exist_ok=True)
+    (cfg_dir / "config.toml").write_text(
+        "\n".join(
+            [
+                f'db_path = "{db_path.as_posix()}"',
+                f'roots = ["{root.as_posix()}"]',
+                'embed_model = "fake"',
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    env = dict(os.environ)
+    env["XDG_CONFIG_HOME"] = str(base / "config")
+    env["XDG_DATA_HOME"] = str(base / "data")
+    env["XDG_RUNTIME_DIR"] = str(base / "runtime")
+    env["SEEKR_CONFIG"] = str(cfg_dir / "config.toml")
+    env["PYTHONPATH"] = os.pathsep.join([str(src), env.get("PYTHONPATH", "")]).rstrip(
+        os.pathsep
+    )
+    return env
+
+
+@unittest.skipUnless(
+    _NEEDS_REAL_SUBPROCESS,
+    "numpy, sqlite-vec, typer and FTS5 are required",
+)
+class SubprocessMcpSectionTests(unittest.TestCase):
+    def test_seekr_mcp_subprocess_get_section_and_list_modules(self) -> None:
+        with short_tempdir("seekr-mcp-sec-") as tmp:
+            base = Path(tmp)
+            root, db_path = _build_course_index(base)
+            trees_path = str((root / "ml" / "week4" / "trees.md").resolve())
+            payload = "\n".join(
+                [
+                    json.dumps({"jsonrpc": "2.0", "id": 1, "method": "initialize"}),
+                    json.dumps({"jsonrpc": "2.0", "method": "notifications/initialized"}),
+                    json.dumps({"jsonrpc": "2.0", "id": 2, "method": "tools/list"}),
+                    json.dumps(
+                        {
+                            "jsonrpc": "2.0",
+                            "id": 3,
+                            "method": "tools/call",
+                            "params": {
+                                "name": "get_section",
+                                "arguments": {"path": trees_path, "locator": "§Trees"},
+                            },
+                        }
+                    ),
+                    json.dumps(
+                        {
+                            "jsonrpc": "2.0",
+                            "id": 4,
+                            "method": "tools/call",
+                            "params": {
+                                "name": "get_section",
+                                "arguments": {
+                                    "path": trees_path,
+                                    "chunk_index": 2,
+                                    "context_chunks": 0,
+                                },
+                            },
+                        }
+                    ),
+                    json.dumps(
+                        {
+                            "jsonrpc": "2.0",
+                            "id": 5,
+                            "method": "tools/call",
+                            "params": {
+                                "name": "get_section",
+                                "arguments": {
+                                    "path": str(root / "not-indexed.md"),
+                                    "chunk_index": 0,
+                                },
+                            },
+                        }
+                    ),
+                    json.dumps(
+                        {
+                            "jsonrpc": "2.0",
+                            "id": 6,
+                            "method": "tools/call",
+                            "params": {"name": "list_modules", "arguments": {}},
+                        }
+                    ),
+                ]
+            ) + "\n"
+            proc = subprocess.run(
+                [sys.executable, "-m", "seekr.cli", "mcp"],
+                input=payload,
+                env=_mcp_subprocess_env(base, db_path, root),
+                capture_output=True,
+                text=True,
+                check=False,
+                timeout=20.0,
+            )
+
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(proc.stderr.strip(), "")
+        responses = [json.loads(line) for line in proc.stdout.splitlines() if line.strip()]
+        self.assertEqual([r["id"] for r in responses], [1, 2, 3, 4, 5, 6])
+
+        tools = responses[1]["result"]["tools"]
+        self.assertEqual(
+            [t["name"] for t in tools], ["search", "similar", "get_section", "list_modules"]
+        )
+
+        section_resp = responses[2]["result"]
+        self.assertFalse(section_resp["isError"], section_resp)
+        body = json.loads(section_resp["content"][0]["text"])
+        self.assertEqual(body["path"], trees_path)
+        self.assertEqual(body["kind"], "markdown")
+        self.assertEqual(body["module"], "ml")
+        self.assertEqual(body["week"], 4)
+        self.assertEqual(body["total_chunks"], 3)
+        self.assertEqual([c["chunk_index"] for c in body["chunks"]], [0, 1, 2])
+        self.assertEqual(
+            [c["locator"] for c in body["chunks"]], ["§Trees", "§Trees", "§Pruning"]
+        )
+        self.assertIn("treesword000", body["chunks"][0]["text"])
+        self.assertIn("pruning notes", body["chunks"][2]["text"])
+
+        chunk_resp = responses[3]["result"]
+        self.assertFalse(chunk_resp["isError"], chunk_resp)
+        body = json.loads(chunk_resp["content"][0]["text"])
+        self.assertEqual([c["chunk_index"] for c in body["chunks"]], [2])
+        self.assertEqual(body["chunks"][0]["locator"], "§Pruning")
+
+        missing_resp = responses[4]["result"]
+        self.assertTrue(missing_resp["isError"])
+        self.assertIn("is not indexed", missing_resp["content"][0]["text"])
+
+        modules_resp = responses[5]["result"]
+        self.assertFalse(modules_resp["isError"], modules_resp)
+        modules = json.loads(modules_resp["content"][0]["text"])["modules"]
+        self.assertEqual([m["module"] for m in modules], ["ml", "stats"])
+        ml = modules[0]
+        self.assertEqual(ml["documents"], 2)
+        self.assertEqual(ml["chunks"], 4)
+        self.assertEqual(ml["weeks"], [2, 4])
+        stats = modules[1]
+        self.assertEqual(stats["documents"], 1)
+        self.assertEqual(stats["chunks"], 1)
+        self.assertEqual(stats["weeks"], [1])
+
+    def test_seekr_mcp_subprocess_resources_and_clean_stdout(self) -> None:
+        with short_tempdir("seekr-mcp-res-") as tmp:
+            base = Path(tmp)
+            root, db_path = _build_course_index(base)
+            payload = "\n".join(
+                [
+                    json.dumps({"jsonrpc": "2.0", "id": 1, "method": "initialize"}),
+                    json.dumps({"jsonrpc": "2.0", "method": "notifications/initialized"}),
+                    json.dumps({"jsonrpc": "2.0", "id": 2, "method": "resources/list"}),
+                    json.dumps(
+                        {
+                            "jsonrpc": "2.0",
+                            "id": 3,
+                            "method": "resources/read",
+                            "params": {"uri": "seekr://modules"},
+                        }
+                    ),
+                    json.dumps(
+                        {
+                            "jsonrpc": "2.0",
+                            "id": 4,
+                            "method": "resources/read",
+                            "params": {"uri": "seekr://bogus"},
+                        }
+                    ),
+                    json.dumps(
+                        {
+                            "jsonrpc": "2.0",
+                            "id": 5,
+                            "method": "tools/call",
+                            "params": {"name": "list_modules", "arguments": {}},
+                        }
+                    ),
+                ]
+            ) + "\n"
+            proc = subprocess.run(
+                [sys.executable, "-m", "seekr.cli", "mcp"],
+                input=payload,
+                env=_mcp_subprocess_env(base, db_path, root),
+                capture_output=True,
+                text=True,
+                check=False,
+                timeout=20.0,
+            )
+
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(proc.stderr.strip(), "")
+        responses = [json.loads(line) for line in proc.stdout.splitlines() if line.strip()]
+        self.assertEqual([r["id"] for r in responses], [1, 2, 3, 4, 5])
+
+        resources = responses[1]["result"]["resources"]
+        self.assertEqual([r["uri"] for r in resources], ["seekr://modules"])
+
+        contents = responses[2]["result"]["contents"]
+        self.assertEqual(len(contents), 1)
+        self.assertEqual(contents[0]["uri"], "seekr://modules")
+        resource_payload = json.loads(contents[0]["text"])
+
+        self.assertEqual(responses[3]["error"]["code"], -32602)
+
+        modules_resp = responses[4]["result"]
+        self.assertFalse(modules_resp["isError"], modules_resp)
+        tool_payload = json.loads(modules_resp["content"][0]["text"])
+        self.assertEqual(resource_payload, tool_payload)
+        self.assertEqual(
+            [m["module"] for m in tool_payload["modules"]], ["ml", "stats"]
+        )
