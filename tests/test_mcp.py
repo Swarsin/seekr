@@ -331,6 +331,7 @@ class SubprocessMcpRoundtripTests(unittest.TestCase):
                 env=env,
                 capture_output=True,
                 text=True,
+                encoding="utf-8",
                 check=False,
                 timeout=15.0,
             )
@@ -973,6 +974,35 @@ class McpGetSectionReaderTests(_SectionIndexTestCase):
         self.assertEqual(payload["path"], self.pages_path)
         self.assertEqual([c["chunk_index"] for c in payload["chunks"]], [1, 2])
 
+    def test_read_section_resolves_relative_paths_from_short_or_symlinked_cwd(self) -> None:
+        alias_cwd = str(self.base.parent / "SHORT~1")
+        canonical_cwd = str(self.base.resolve())
+        real_realpath = os.path.realpath
+
+        def fake_realpath(value: str | os.PathLike[str], **kwargs: Any) -> str:
+            text = os.fspath(value)
+            if text == alias_cwd:
+                return canonical_cwd
+            return real_realpath(text, **kwargs)
+
+        real_resolve = Path.resolve
+
+        def refusing_resolve(self: Path, *args: Any, **kwargs: Any) -> Path:
+            if self.name == "book.pdf":
+                raise AssertionError("document path was probed on disk")
+            return real_resolve(self, *args, **kwargs)
+
+        with (
+            mock.patch("os.getcwd", return_value=alias_cwd),
+            mock.patch("os.path.realpath", side_effect=fake_realpath),
+            mock.patch.object(Path, "resolve", refusing_resolve),
+        ):
+            payload = read_section(
+                "ml/week4/book.pdf", locator="p.4", context_chunks=0, cfg=self.cfg
+            )
+        self.assertEqual(payload["path"], self.pages_path)
+        self.assertEqual([c["chunk_index"] for c in payload["chunks"]], [1, 2])
+
     def test_read_section_on_empty_index(self) -> None:
         cfg = self.empty_index_cfg()
         with self.assertRaises(LookupError) as ctx:
@@ -1535,6 +1565,7 @@ class SubprocessMcpSectionTests(unittest.TestCase):
                 env=_mcp_subprocess_env(base, db_path, root),
                 capture_output=True,
                 text=True,
+                encoding="utf-8",
                 check=False,
                 timeout=20.0,
             )
@@ -1628,6 +1659,7 @@ class SubprocessMcpSectionTests(unittest.TestCase):
                 env=_mcp_subprocess_env(base, db_path, root),
                 capture_output=True,
                 text=True,
+                encoding="utf-8",
                 check=False,
                 timeout=20.0,
             )
@@ -1709,6 +1741,7 @@ class SubprocessMcpSectionTests(unittest.TestCase):
                 env=env,
                 capture_output=True,
                 text=True,
+                encoding="utf-8",
                 check=False,
                 timeout=20.0,
             )
@@ -1800,6 +1833,7 @@ class SubprocessMcpSectionTests(unittest.TestCase):
                 env=env,
                 capture_output=True,
                 text=True,
+                encoding="utf-8",
                 check=False,
                 timeout=20.0,
             )
@@ -1878,6 +1912,7 @@ class SubprocessMcpSectionTests(unittest.TestCase):
                 env=_mcp_subprocess_env(base, db_path, root),
                 capture_output=True,
                 text=True,
+                encoding="utf-8",
                 check=False,
                 timeout=20.0,
             )
@@ -1924,6 +1959,7 @@ class SubprocessMcpSectionTests(unittest.TestCase):
                 env=_mcp_subprocess_env(base, db_path, root),
                 capture_output=True,
                 text=True,
+                encoding="utf-8",
                 check=False,
                 timeout=20.0,
             )

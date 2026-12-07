@@ -335,8 +335,20 @@ def _find_document(
 
     expanded = _expand_current_home(raw)
     absolute = os.path.abspath(expanded)
+    raw_candidates = [expanded, absolute]
+    if (
+        not os.path.isabs(expanded)
+        and not os.path.splitdrive(expanded)[0]
+        and not expanded.startswith(("/", "\\"))
+    ):
+        try:
+            real_cwd = os.path.realpath(os.getcwd())
+        except OSError:
+            real_cwd = None
+        if real_cwd:
+            raw_candidates.append(os.path.normpath(os.path.join(real_cwd, expanded)))
     variants: list[str] = []
-    for value in (expanded, absolute):
+    for value in raw_candidates:
         for candidate in (value, pathnorm.normalize_unicode(value)):
             if candidate != raw and candidate not in variants:
                 variants.append(candidate)
@@ -345,9 +357,15 @@ def _find_document(
         return _document_tuple(row)
 
     if pathnorm.case_insensitive():
+        folded_candidates: list[str] = []
+        for value in raw_candidates[1:]:
+            normalised = pathnorm.normalize_unicode(value)
+            if normalised not in folded_candidates:
+                folded_candidates.append(normalised)
+        placeholders = ", ".join("lower(?)" for _ in folded_candidates)
         row = conn.execute(
-            f"{_DOCUMENT_SQL} WHERE lower(path) = lower(?)",
-            (pathnorm.normalize_unicode(absolute),),
+            f"{_DOCUMENT_SQL} WHERE lower(path) IN ({placeholders})",
+            folded_candidates,
         ).fetchone()
         if row is not None:
             return _document_tuple(row)
