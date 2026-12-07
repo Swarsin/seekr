@@ -3,11 +3,17 @@
 from __future__ import annotations
 
 import importlib
+import importlib.util
 import json
 import re
+import shutil
+import subprocess
+import sys
 import xml.etree.ElementTree as ET
 import zipfile
 import zlib
+from collections.abc import Callable
+from dataclasses import dataclass
 from html.parser import HTMLParser
 from pathlib import Path
 from typing import Any, BinaryIO
@@ -16,12 +22,20 @@ from .extract import ExtractionError, ExtractionResult, _read_text, os_open_path
 from .models import ExtractedUnit
 
 __all__ = [
+    "OcrError",
+    "OcrProbe",
+    "RapidOcr",
+    "TesseractOcr",
+    "available_ocr_backends",
     "extract_docx",
     "extract_html",
     "extract_latex",
     "extract_notebook",
     "extract_org",
     "extract_pptx",
+    "load_ocr_backend",
+    "probe_ocr_backend",
+    "resolve_ocr_backend",
 ]
 
 _OLE2_MAGIC = b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1"
@@ -691,4 +705,215 @@ def extract_org(path: Path) -> ExtractionResult:
     return ExtractionResult(
         units=[ExtractedUnit(text="\n".join(lines), locator="", loc_start=0.0)],
         warnings=warnings,
+    )
+
+
+# -- optional local OCR backends ---------------------------------------------
+#
+# Both engines run entirely on this machine.  rapidocr_onnxruntime ships its
+# models inside the wheel and tesseract reads locally installed language data,
+# so neither downloads anything.  Neither is a required dependency.
+
+_RAPIDOCR_MODULE = "rapidocr_onnxruntime"
+_TESSERACT_TIMEOUT_SECONDS = 120.0
+_TESSERACT_PROBE_TIMEOUT_SECONDS = 10.0
+# ``tesseract stdin stdout`` without ``-l`` reads English language data.
+_TESSERACT_LANGUAGE = "eng"
+
+
+class OcrError(RuntimeError):
+    """Raised when a local OCR engine fails to recognize a page image."""
+
+
+def _no_window_kwargs() -> dict[str, Any]:
+    if sys.platform == "win32":
+        return {"creationflags": getattr(subprocess, "CREATE_NO_WINDOW", 0)}
+    return {}
+
+
+class TesseractOcr:
+    """OCR through a locally installed ``tesseract`` executable."""
+
+    name = "tesseract"
+
+    def __init__(
+        self, executable: str, *, timeout: float = _TESSERACT_TIMEOUT_SECONDS
+    ) -> None:
+        self.executable = executable
+        self.timeout = timeout
+
+    def verify(self) -> None:
+        """Run ``tesseract --list-langs`` offline and check English data exists.
+
+        Raises :class:`OcrError` when the executable cannot run, exits with an
+        error, or has no ``eng`` language data (which recognition relies on).
+        """
+        try:
+            completed = subprocess.run(
+                [self.executable, "--list-langs"],
+                capture_output=True,
+                timeout=_TESSERACT_PROBE_TIMEOUT_SECONDS,
+                check=False,
+                **_no_window_kwargs(),
+            )
+        except subprocess.TimeoutExpired as exc:
+            raise OcrError(
+                f"tesseract --list-langs timed out after {_TESSERACT_PROBE_TIMEOUT_SECONDS:g}s"
+            ) from exc
+        except OSError as exc:
+            raise OcrError(f"cannot run tesseract: {exc}") from exc
+        stdout = completed.stdout.decode("utf-8", errors="replace")
+        stderr = completed.stderr.decode("utf-8", errors="replace")
+        if completed.returncode != 0:
+            detail = stderr.strip() or stdout.strip()
+            raise OcrError(
+                detail or f"tesseract --list-langs exited with status {completed.returncode}"
+            )
+        # Older releases print the list on stderr; the first line is a header.
+        languages = {line.strip() for line in (stdout + "\n" + stderr).splitlines()}
+        if _TESSERACT_LANGUAGE not in languages:
+            raise OcrError(
+                f"tesseract has no {_TESSERACT_LANGUAGE!r} language data; install the "
+                f"{_TESSERACT_LANGUAGE} traineddata (for example tesseract-ocr-eng)"
+            )
+
+    def recognize(self, image: bytes) -> str:
+        try:
+            completed = subprocess.run(
+                [self.executable, "stdin", "stdout"],
+                input=image,
+                capture_output=True,
+                timeout=self.timeout,
+                check=False,
+                **_no_window_kwargs(),
+            )
+        except subprocess.TimeoutExpired as exc:
+            raise OcrError(f"tesseract timed out after {self.timeout:g}s") from exc
+        except OSError as exc:
+            raise OcrError(f"cannot run tesseract: {exc}") from exc
+        if completed.returncode != 0:
+            detail = completed.stderr.decode("utf-8", errors="replace").strip()
+            raise OcrError(detail or f"tesseract exited with status {completed.returncode}")
+        return completed.stdout.decode("utf-8", errors="replace")
+
+
+class RapidOcr:
+    """OCR through the optional ``rapidocr_onnxruntime`` package."""
+
+    name = "rapidocr"
+
+    def __init__(self) -> None:
+        module = importlib.import_module(_RAPIDOCR_MODULE)
+        self._engine = module.RapidOCR()
+
+    def recognize(self, image: bytes) -> str:
+        result, _elapsed = self._engine(image)
+        lines: list[str] = []
+        for item in result or ():
+            if len(item) > 1 and item[1]:
+                lines.append(str(item[1]).strip())
+        return "\n".join(line for line in lines if line)
+
+
+def _rapidocr_location() -> str | None:
+    try:
+        spec = importlib.util.find_spec(_RAPIDOCR_MODULE)
+    except (ImportError, ValueError):
+        return None
+    if spec is None:
+        return None
+    return str(getattr(spec, "origin", None) or _RAPIDOCR_MODULE)
+
+
+def available_ocr_backends() -> dict[str, str | None]:
+    """Return where each local OCR backend is installed, without loading it."""
+    return {"rapidocr": _rapidocr_location(), "tesseract": shutil.which("tesseract")}
+
+
+OcrBackendLoader = Callable[[str, str], Any]
+
+# Backends each ocr_mode tries, in order of preference.
+_OCR_CANDIDATES: dict[str, tuple[str, ...]] = {
+    "auto": ("rapidocr", "tesseract"),
+    "rapidocr": ("rapidocr",),
+    "tesseract": ("tesseract",),
+}
+
+
+@dataclass(frozen=True)
+class OcrProbe:
+    """Which OCR backend *mode* would actually run, and why others did not load."""
+
+    backend: str | None
+    location: str | None
+    failures: tuple[tuple[str, str], ...] = ()
+
+
+def load_ocr_backend(name: str, location: str) -> RapidOcr | TesseractOcr:
+    """Instantiate and check the installed backend *name* found at *location*.
+
+    tesseract is verified offline with ``--list-langs``; an engine that cannot
+    actually run raises, exactly as it would during indexing.
+    """
+    if name == "rapidocr":
+        return RapidOcr()
+    if name == "tesseract":
+        backend = TesseractOcr(location)
+        backend.verify()
+        return backend
+    raise ValueError(f"unknown OCR backend {name!r}")
+
+
+def _load_first_ocr_backend(
+    mode: str, available: dict[str, str | None], load: OcrBackendLoader
+) -> tuple[Any, str | None, list[tuple[str, Exception]]]:
+    failures: list[tuple[str, Exception]] = []
+    for name in _OCR_CANDIDATES.get(mode, ()):
+        location = available.get(name)
+        if location is None:
+            continue
+        try:
+            return load(name, location), name, failures
+        except Exception as exc:  # noqa: BLE001 - try the next installed backend
+            failures.append((name, exc))
+    return None, None, failures
+
+
+def resolve_ocr_backend(mode: str) -> RapidOcr | TesseractOcr | None:
+    """Load the local OCR backend selected by *mode*, or ``None`` if missing.
+
+    ``auto`` prefers rapidocr_onnxruntime and falls back to tesseract.  When
+    every installed candidate fails to load, the first load error is raised so
+    callers can report why.
+    """
+    backend, _name, failures = _load_first_ocr_backend(
+        mode, available_ocr_backends(), load_ocr_backend
+    )
+    if backend is None and failures:
+        raise failures[0][1]
+    return backend
+
+
+def probe_ocr_backend(
+    mode: str,
+    *,
+    available: dict[str, str | None] | None = None,
+    load: OcrBackendLoader | None = None,
+) -> OcrProbe:
+    """Load backends exactly as indexing would and report what *mode* runs.
+
+    Unlike :func:`available_ocr_backends`, an installed engine that cannot be
+    instantiated (for example a broken onnxruntime) is reported as a failure
+    rather than as ready.
+    """
+    locations = available_ocr_backends() if available is None else available
+    _backend, name, failures = _load_first_ocr_backend(
+        mode, locations, load or load_ocr_backend
+    )
+    return OcrProbe(
+        backend=name,
+        location=locations.get(name) if name is not None else None,
+        failures=tuple(
+            (failed, f"{exc.__class__.__name__}: {exc}") for failed, exc in failures
+        ),
     )

@@ -22,6 +22,9 @@ DEFAULT_CHUNK_TARGET_WORDS = 300
 DEFAULT_CHUNK_MAX_WORDS = 450
 DEFAULT_CHUNK_OVERLAP_WORDS = 50
 DEFAULT_POLL_INTERVAL_SECONDS = 15
+DEFAULT_OCR_MODE = "off"
+VALID_OCR_MODES = ("off", "auto", "tesseract", "rapidocr")
+DEFAULT_OCR_MIN_WORDS = 20
 DEFAULT_IGNORE_GLOBS: tuple[str, ...] = (
     ".git",
     "node_modules",
@@ -71,6 +74,8 @@ class Config:
     week_pattern: str = DEFAULT_WEEK_PATTERN
     course_structure: bool = True
     poll_interval_seconds: int = DEFAULT_POLL_INTERVAL_SECONDS
+    ocr_mode: str = DEFAULT_OCR_MODE
+    ocr_min_words: int = DEFAULT_OCR_MIN_WORDS
 
     def __post_init__(self) -> None:
         if not isinstance(self.roots, tuple) or not all(
@@ -140,6 +145,15 @@ class Config:
             raise ConfigError("poll_interval_seconds must be an integer")
         if self.poll_interval_seconds < 1:
             raise ConfigError("poll_interval_seconds must be >= 1")
+        if not isinstance(self.ocr_mode, str) or self.ocr_mode not in VALID_OCR_MODES:
+            choices = ", ".join(VALID_OCR_MODES)
+            raise ConfigError(
+                f"ocr_mode must be one of {choices}; update ocr_mode in config.toml"
+            )
+        if not isinstance(self.ocr_min_words, int) or isinstance(self.ocr_min_words, bool):
+            raise ConfigError("ocr_min_words must be an integer")
+        if self.ocr_min_words < 1:
+            raise ConfigError("ocr_min_words must be >= 1")
 
 
 def _read_toml(path: Path) -> dict[str, Any]:
@@ -225,5 +239,9 @@ def load_config(path: Path | None = None) -> Config:
         values["course_structure"] = data["course_structure"]
     if "poll_interval_seconds" in data:
         values["poll_interval_seconds"] = data["poll_interval_seconds"]
+    if "ocr_mode" in data:
+        values["ocr_mode"] = data["ocr_mode"]
+    if "ocr_min_words" in data:
+        values["ocr_min_words"] = data["ocr_min_words"]
 
     return Config(**values)
