@@ -105,7 +105,7 @@ function document() {
   return doc;
 }
 
-async function boot({quick = false, native = false, rejectSettings = false, search = null} = {}) {
+async function boot({quick = false, native = false, rejectSettings = false, search = null, narrow = false, openFails = false} = {}) {
   const doc = document(), calls = [], invokes = [], timers = new Map(), listeners = {};
   let nextTimer = 0;
   const status = {
@@ -125,6 +125,7 @@ async function boot({quick = false, native = false, rejectSettings = false, sear
     clearTimeout: id => timers.delete(id),
     addEventListener: (name, callback) => (listeners[name] ||= []).push(callback),
     confirm: () => true,
+    matchMedia: query => ({matches: narrow && /max-width/.test(query)}),
   };
   win.historyCalls = [];
   win.history = {replaceState: (_state, _title, url) => {
@@ -148,13 +149,16 @@ async function boot({quick = false, native = false, rejectSettings = false, sear
     else if (url === "/api/status") data = status;
     else if (url === "/api/roots") data = {roots:["/synthetic"], config_path:"/synthetic/config.toml", revision:"r"};
     else if (url === "/api/course") data = {modules:[{name:"logic", display:"logic", weeks:[1], files:3}]};
-    else if (url === "/api/search") data = search ? search(JSON.parse(init.body)) : {hits:[hit], took_ms:2, spread:[]};
+    else if (url === "/api/search") data = search ? await search(JSON.parse(init.body)) : {hits:[hit], took_ms:2, spread:[]};
     else if (url.startsWith("/api/preview?")) data = {chunk:7, ...hit, text:"alpha full passage", page_image:false};
     else if (url === "/api/config") {
       if (init.method === "POST" && rejectSettings) {
         code = 409; data = {error:{code:"stale_config", message:"config changed"}};
       } else data = settings;
-    } else if (url === "/api/open") data = {opened:true};
+    } else if (url === "/api/open") {
+      if (openFails) throw new TypeError("Failed to fetch");
+      data = {opened:true};
+    }
     else throw Error("Unexpected request " + url);
     return {ok:code === 200, status:code, headers:{get:() => "application/json"},
       text:async () => JSON.stringify(data), json:async () => data};
@@ -403,4 +407,149 @@ test("a main-window hash with a query restores the search beside the preview", a
   assert.equal(app.doc.getElementById("hit-list").hidden, false);
   assert.equal(app.doc.getElementById("preview-panel").hidden, false);
   assert.equal(app.doc.getElementById("preview-text").textContent, "alpha full passage");
+});
+
+function deferred() {
+  let resolve;
+  const promise = new Promise(done => { resolve = done; });
+  return {promise, resolve};
+}
+
+function hitNamed(name, extra = {}) {
+  return {chunk_id:extra.chunk_id || 11, path:"/synthetic/" + name, kind:"markdown", locator:"L1",
+    snippet:"alpha passage", module:"logic", week:1, score:1, highlights:[[0, 5]], ...extra};
+}
+
+function shownNames(app) {
+  return app.doc.getElementById("hit-list").querySelectorAll(".hit-name").map(node => node.textContent);
+}
+
+test("changing the match mode supersedes a search that is still pending", async () => {
+  const replies = [];
+  const app = await boot({search: body => { const d = deferred(); replies.push({body, d}); return d.promise; }});
+  app.doc.getElementById("query").value = "alpha";
+  app.doc.getElementById("search-form").fire("submit");
+  await app.settle();
+  assert.equal(replies.length, 1);
+  const keyword = app.doc.querySelectorAll('input[name="mode"]').find(radio => radio.value === "keyword");
+  app.doc.querySelectorAll('input[name="mode"]').forEach(radio => { radio.checked = radio === keyword; });
+  keyword.fire("change");
+  await app.settle();
+  assert.equal(replies.length, 2, "the mode change must start a new search at once");
+  assert.equal(replies[1].body.mode, "keyword");
+  const first = app.calls.filter(call => call.url === "/api/search")[0];
+  assert.equal(first.init.signal.aborted, true, "the superseded request is aborted");
+  replies[1].d.resolve({hits:[hitNamed("keyword.md")], took_ms:1, spread:[]});
+  await app.settle();
+  replies[0].d.resolve({hits:[hitNamed("hybrid.md")], took_ms:1, spread:[]});
+  await app.settle();
+  assert.deepEqual(shownNames(app), ["keyword.md"]);
+  assert.equal(app.doc.getElementById("results").getAttribute("aria-busy"), "false");
+  assert.equal(app.doc.getElementById("search-submit").textContent, "Search");
+});
+
+test("arrow keys inside an open preview never move focus behind it", async () => {
+  const two = [hitNamed("one.md", {chunk_id:7}), hitNamed("two.md", {chunk_id:8})];
+  const app = await boot({search: () => ({hits:two, took_ms:1, spread:[]})});
+  await searchFor(app, "alpha");
+  const cards = app.doc.getElementById("hit-list").querySelectorAll(".hit");
+  await cards[0].querySelector(".hit-preview").fire("click");
+  await app.settle();
+  const title = app.doc.getElementById("preview-title");
+  assert.ok(app.doc.activeElement === title, "preview took focus");
+  const event = await app.doc.fire("keydown", {target:title, key:"ArrowDown"});
+  assert.ok(app.doc.activeElement === title, "focus stays in the preview");
+  assert.ok(!event.prevented, "the preview body may scroll natively");
+  await app.doc.fire("keydown", {target:title, key:"Escape"});
+  assert.ok(app.doc.activeElement === cards[0], "focus returns to the hit that opened the preview");
+});
+
+test("arrow keys are ignored behind the narrow-screen preview drawer", async () => {
+  const two = [hitNamed("one.md", {chunk_id:7}), hitNamed("two.md", {chunk_id:8})];
+  const app = await boot({narrow:true, search: () => ({hits:two, took_ms:1, spread:[]})});
+  await searchFor(app, "alpha");
+  const cards = app.doc.getElementById("hit-list").querySelectorAll(".hit");
+  await cards[0].querySelector(".hit-preview").fire("click");
+  await app.settle();
+  await app.doc.fire("keydown", {target:app.doc.body, key:"ArrowDown"});
+  assert.ok(app.doc.activeElement === app.doc.getElementById("preview-title"));
+  assert.ok(!cards[1].classList.contains("is-active"));
+  await app.doc.getElementById("preview-close").fire("click");
+  assert.ok(app.doc.activeElement === cards[0]);
+});
+
+test("an empty quick reply collapses the combobox", async () => {
+  let hits = [hitNamed("one.md", {chunk_id:7})];
+  const app = await boot({quick:true, search: () => ({hits, took_ms:1})});
+  const query = app.doc.getElementById("query");
+  query.value = "alpha";
+  await query.fire("input");
+  for (const callback of [...app.timers.values()]) callback();
+  await app.settle();
+  assert.equal(query.getAttribute("aria-expanded"), "true");
+  hits = [];
+  query.value = "alphaz";
+  await query.fire("input");
+  for (const callback of [...app.timers.values()]) callback();
+  await app.settle();
+  assert.equal(app.doc.getElementById("hit-list").hidden, true);
+  assert.equal(query.getAttribute("aria-expanded"), "false");
+  assert.equal(query.getAttribute("aria-activedescendant"), null);
+});
+
+test("the exact-words cue reflects the whole reply, not a spread slice, and shows in quick search", async () => {
+  const marked = hitNamed("marked.md", {chunk_id:7, week:1});
+  const plain = hitNamed("plain.md", {chunk_id:8, week:2, highlights:[]});
+  const app = await boot({search: () => ({hits:[marked, plain], took_ms:1, spread:[
+    {module:"logic", week:1, first:true, chunk_ids:[7]},
+    {module:"logic", week:2, first:false, chunk_ids:[8]},
+  ]})});
+  await searchFor(app, "alpha");
+  const state = app.doc.getElementById("results-state");
+  assert.doesNotMatch(state.textContent, /No exact word matches/);
+  const weekTwo = app.doc.getElementById("spread-strip").querySelectorAll(".spread-chip")[1];
+  await weekTwo.fire("click");
+  await app.settle();
+  assert.deepEqual(shownNames(app), ["plain.md"]);
+  assert.doesNotMatch(state.textContent, /No exact word matches/, "a slice must not fabricate the cue");
+
+  const quick = await boot({quick:true, search: () => ({hits:[plain], took_ms:1})});
+  const query = quick.doc.getElementById("query");
+  query.value = "zebra";
+  await query.fire("input");
+  for (const callback of [...quick.timers.values()]) callback();
+  await quick.settle();
+  assert.match(quick.doc.getElementById("results-state").textContent, /No exact word matches/);
+});
+
+test("an unlabelled spread group runs a wider bounded search instead of a dead end", async () => {
+  const orphan = hitNamed("orphan.md", {chunk_id:50, module:null, week:null});
+  const app = await boot({search: body => ({took_ms:1,
+    hits: body.k > 10 ? [app.hit, orphan] : [app.hit],
+    spread: [{module:"logic", week:1, first:true, chunk_ids:[7]}, {module:null, week:null, first:false, chunk_ids:[50]}]})});
+  await searchFor(app, "alpha");
+  const chips = app.doc.getElementById("spread-strip").querySelectorAll(".spread-chip");
+  assert.equal(chips[1].getAttribute("aria-label"), "other, no week label, 1 passage");
+  await chips[1].fire("click");
+  await app.settle();
+  const wider = searchBodies(app).at(-1);
+  assert.equal(wider.k, 50);
+  assert.equal(wider.module, undefined);
+  assert.equal(wider.week, undefined);
+  assert.deepEqual(shownNames(app), ["orphan.md"]);
+  assert.equal(app.doc.getElementById("filter-k").value, "10", "the visible filter is untouched");
+});
+
+test("a failed direct Open restores the card and explains the failure", async () => {
+  const app = await boot({openFails:true});
+  await searchFor(app, "alpha");
+  const card = app.doc.getElementById("hit-list").querySelector(".hit");
+  const openBtn = card.querySelector(".hit-open");
+  await openBtn.fire("click");
+  await app.settle();
+  const status = card.querySelector(".copy-status");
+  assert.notEqual(status.textContent, "Opening…");
+  assert.match(status.textContent, /responding/);
+  assert.equal(openBtn.disabled, false);
+  assert.equal(openBtn.textContent, "Open");
 });

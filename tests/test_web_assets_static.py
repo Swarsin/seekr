@@ -339,3 +339,20 @@ class SearchLayoutStaticTests(unittest.TestCase):
         self.assertIsNotNone(listener)
         assert listener is not None
         self.assertIn("rerunCourseSearch()", listener.group(1))
+
+
+class SearchRobustnessStaticTests(unittest.TestCase):
+    """Searches can be superseded and narrow-screen checks stay feature-detected."""
+
+    def setUp(self) -> None:
+        self.js = APP_JS.read_text(encoding="utf-8")
+
+    def test_search_requests_are_abortable(self) -> None:
+        self.assertRegex(self.js, r'api\("POST", "/api/search", [^)]*signal')
+        self.assertIn("state.searchAbort.abort()", self.js)
+
+    def test_match_media_is_feature_detected(self) -> None:
+        for call in re.finditer(r"window\.matchMedia\(", self.js):
+            preceding = self.js[max(0, call.start() - 120):call.start()]
+            self.assertIn('typeof window.matchMedia === "function"', preceding)
+        self.assertIn("window.matchMedia(", self.js)

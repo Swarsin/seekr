@@ -55,6 +55,13 @@
     searchSeq: 0,
     searchInFlight: false,
     searchQueued: false,
+    searchAbort: null,
+    searchOwner: null,
+    pinnedSpreadGroup: null,
+    pendingSpreadGroup: null,
+    widenedSpreadKey: null,
+    lastLowConfidence: false,
+    previewReturnIndex: -1,
     searchShown: false,
     searchError: null,
     lastHits: [],
@@ -1623,7 +1630,7 @@
     return "";
   }
 
-  function buildSearchRequest() {
+  function buildSearchRequest(overrides) {
     var query = byId("query").value;
     var body = { query: query, mode: selectedMode(), spread: true };
     var limits = session.limits || {};
@@ -1641,6 +1648,9 @@
       body.k = Math.min(body.k, 8);
       body.per_file = 1;
       body.spread = false;
+    }
+    if (overrides && typeof overrides.k === "number") {
+      body.k = overrides.k;
     }
     var mod = byId("module-filter").value;
     if (mod) {
@@ -1693,10 +1703,24 @@
     }
   }
 
-  async function runSearch() {
+  // options.supersede: a control changed what the pending search should be,
+  // so abort it and start over instead of queueing behind a stale request.
+  // options.k: a one-off result count that leaves the visible filter alone.
+  async function runSearch(options) {
+    var opts = options || {};
     if (quickMode && quickTimer) {
       window.clearTimeout(quickTimer);
       quickTimer = null;
+    }
+    if (state.searchInFlight && opts.supersede) {
+      if (state.searchAbort) {
+        state.searchAbort.abort();
+      }
+      state.searchAbort = null;
+      state.searchOwner = null;
+      state.searchQueued = false;
+      state.searchSeq += 1;
+      setSearchBusy(false);
     }
     if (state.searchInFlight) {
       if (!state.searchQueued) {
@@ -1707,7 +1731,7 @@
       return;
     }
     quickPending = false;
-    var built = buildSearchRequest();
+    var built = buildSearchRequest({ k: opts.k });
     var seq = ++state.searchSeq;
     var results = byId("results");
 
@@ -1740,8 +1764,12 @@
 
     setSearchBusy(true);
     setText(byId("results-meta"), "Searching…");
+    var controller = typeof AbortController === "function" ? new AbortController() : null;
+    var owner = {};
+    state.searchAbort = controller;
+    state.searchOwner = owner;
     try {
-      var result = await api("POST", "/api/search", body);
+      var result = await api("POST", "/api/search", body, { signal: controller ? controller.signal : undefined });
       if (seq !== state.searchSeq || state.searchQueued) {
         return;
       }
@@ -1756,11 +1784,23 @@
       }
       renderSearchFailure(err, body);
     } finally {
-      setSearchBusy(false);
-      if (state.searchQueued) {
-        state.searchQueued = false;
-        runSearch();
+      // A superseded search no longer owns the busy state or the queue.
+      if (state.searchOwner === owner) {
+        state.searchOwner = null;
+        state.searchAbort = null;
+        setSearchBusy(false);
+        if (state.searchQueued) {
+          state.searchQueued = false;
+          runSearch();
+        }
       }
+    }
+  }
+
+  function collapseQuickCombobox() {
+    if (quickMode) {
+      byId("query").setAttribute("aria-expanded", "false");
+      byId("query").removeAttribute("aria-activedescendant");
     }
   }
 
@@ -1777,6 +1817,8 @@
   }
 
   function showSearchError(node) {
+    state.pendingSpreadGroup = null;
+    state.pinnedSpreadGroup = null;
     state.searchShown = false;
     state.searchError = node;
     state.lastHits = [];
@@ -1866,15 +1908,17 @@
   }
 
   function findSelectedSpreadGroup() {
-    if (!state.selectedSpreadKey || !Array.isArray(state.lastSpread)) {
+    if (!state.selectedSpreadKey) {
       return null;
     }
-    for (var i = 0; i < state.lastSpread.length; i += 1) {
-      if (spreadKey(state.lastSpread[i]) === state.selectedSpreadKey) {
-        return state.lastSpread[i];
+    var groups = Array.isArray(state.lastSpread) ? state.lastSpread : [];
+    for (var i = 0; i < groups.length; i += 1) {
+      if (spreadKey(groups[i]) === state.selectedSpreadKey) {
+        return groups[i];
       }
     }
-    return null;
+    var pinned = state.pinnedSpreadGroup;
+    return pinned && spreadKey(pinned) === state.selectedSpreadKey ? pinned : null;
   }
 
   function hitMatchesSpreadGroup(hit, group) {
@@ -1921,8 +1965,16 @@
       return mod && mod.name === group.module;
     });
     var hasWeek = typeof group.week === "number" && isFinite(group.week);
-    if (!moduleKnown && !hasWeek) {
-      return false;
+    if (!moduleKnown || !hasWeek) {
+      // Filters can't express "no module" or "no week", so fetch a wider,
+      // bounded slice with the current filters and keep the group selected.
+      if (state.widenedSpreadKey === spreadKey(group)) {
+        return false;
+      }
+      var limits = session.limits || {};
+      state.pendingSpreadGroup = group;
+      runSearch({ supersede: true, k: numberOr(limits.k_max, 50) });
+      return true;
     }
     byId("module-filter").value = moduleKnown ? group.module : "";
     renderWeekOptions();
@@ -1934,7 +1986,7 @@
       select.value = hasWeek ? String(group.week) : "";
     });
     renderFilterCount();
-    runSearch();
+    runSearch({ supersede: true });
     return true;
   }
 
@@ -2007,6 +2059,20 @@
     append(strip, rows);
   }
 
+  function hitHasHighlight(hit, terms) {
+    var text = str(hit.snippet);
+    if (Array.isArray(hit.highlights)) {
+      return hit.highlights.some(function (pair) {
+        return Array.isArray(pair) && pair.length >= 2 && Number(pair[0]) < Number(pair[1]) &&
+          Number(pair[1]) > 0 && Number(pair[0]) < text.length;
+      });
+    }
+    if (!terms.length || !text) {
+      return false;
+    }
+    return new RegExp("(" + terms.map(escapeRegExp).join("|") + ")", "iu").test(text);
+  }
+
   function renderHits(body, data) {
     state.searchShown = true;
     state.searchError = null;
@@ -2018,7 +2084,18 @@
     state.lastQuery = body.query.trim();
     state.lastTerms = queryTerms(body.query);
     state.lastMode = body.mode;
+    // Judged once per reply, so a spread slice can never fake or hide it.
+    state.lastLowConfidence = body.mode === "hybrid" && state.lastHits.length > 0 &&
+      !state.lastHits.some(function (hit) { return hitHasHighlight(hit, state.lastTerms); });
     state.selectedSpreadKey = null;
+    state.widenedSpreadKey = null;
+    // Only the reply to a widened group search keeps that group selected.
+    state.pinnedSpreadGroup = state.pendingSpreadGroup;
+    state.pendingSpreadGroup = null;
+    if (state.pinnedSpreadGroup) {
+      state.selectedSpreadKey = spreadKey(state.pinnedSpreadGroup);
+      state.widenedSpreadKey = state.selectedSpreadKey;
+    }
     closePreview();
     // Quick search highlights the first row so Enter acts on it at once.
     state.activeHitIndex = quickMode && state.lastHits.length ? 0 : -1;
@@ -2037,6 +2114,7 @@
     var totalHits = state.lastHits.length;
     if (totalHits === 0) {
       show(list, false);
+      collapseQuickCombobox();
       setText(meta, "");
       state.visibleHits = [];
       state.activeHitIndex = -1;
@@ -2063,9 +2141,13 @@
 
     if (filtered.length === 0) {
       show(list, false);
+      collapseQuickCombobox();
       setText(meta, "Showing 0 of " + plural(totalHits, "passage", "passages") + ".");
+      var widened = state.widenedSpreadKey !== null && state.widenedSpreadKey === state.selectedSpreadKey;
       append(holder, notice("quiet", "No matching passages in this group", [
-        "This group was found in the broader course spread, outside the top " + formatCount(totalHits) + " results shown.",
+        widened ?
+          "A wider search of the top " + formatCount(totalHits) + " results still didn’t include passages from this group." :
+          "This group was found in the broader course spread, outside the top " + formatCount(totalHits) + " results shown.",
       ], [button("All results", "button-quiet", function () {
         state.selectedSpreadKey = null;
         renderSpreadStrip();
@@ -2082,7 +2164,7 @@
       byId("query").setAttribute("aria-expanded", "true");
     }
     updateActiveHitClasses();
-    if (!quickMode && state.lastMode === "hybrid" && !list.querySelector("mark")) {
+    if (state.lastLowConfidence) {
       append(holder, notice("quiet", null, ["No exact word matches — showing closest semantic passages."],
         [button("Try Exact words", "button-secondary low-confidence-retry", function () {
           setMode("keyword");
@@ -2263,7 +2345,7 @@
     openBtn.setAttribute("aria-describedby", nameId);
     openBtn.addEventListener("click", function (event) {
       event.stopPropagation();
-      openChunk(hit.chunk_id, status);
+      openChunk(hit.chunk_id, status, openBtn);
     });
 
     var copyButton = el("button", "button button-quiet hit-copy", "Copy location");
@@ -2338,10 +2420,32 @@
       }
       return;
     }
+    state.previewReturnIndex = index;
     openPreview(state.visibleHits[index], true);
   }
 
   // ---------------------------------------------------------------- preview & open
+
+  function isInside(node, container) {
+    for (var current = node; current; current = current.parentElement) {
+      if (current === container) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  // Below 860px the preview is a drawer over the results.
+  function previewIsOverlay() {
+    return state.previewOpen && typeof window.matchMedia === "function" &&
+      window.matchMedia("(max-width: 860px)").matches;
+  }
+
+  // Keys aimed at the preview (or at results hidden behind its drawer) must
+  // not drive the hit list.
+  function previewOwnsKeys(target) {
+    return state.previewOpen && (previewIsOverlay() || isInside(target, byId("preview-panel")));
+  }
 
   function revokePreviewObjectUrl() {
     var img = byId("preview-image");
@@ -2413,9 +2517,15 @@
     byId("results-and-preview").classList.remove("has-preview");
     updateActiveHitClasses();
 
+    var returnIndex = state.previewReturnIndex;
+    state.previewReturnIndex = -1;
     if (restoreFocus) {
-      var activeNode = state.activeHitIndex >= 0 ?
-        byId("hit-list").querySelector('.hit[data-hit-index="' + state.activeHitIndex + '"]') : null;
+      if (returnIndex >= 0 && returnIndex < state.visibleHits.length) {
+        state.activeHitIndex = returnIndex;
+        updateActiveHitClasses();
+      }
+      var activeNode = returnIndex >= 0 ?
+        byId("hit-list").querySelector('.hit[data-hit-index="' + returnIndex + '"]') : null;
       (activeNode || byId("query")).focus({ preventScroll: true });
     }
   }
@@ -2500,7 +2610,7 @@
     }
   }
 
-  async function openChunk(chunkId, statusEl) {
+  async function openChunk(chunkId, statusEl, cardButton) {
     if (typeof chunkId !== "number" || !isFinite(chunkId) || chunkId <= 0) {
       return;
     }
@@ -2512,6 +2622,9 @@
     var feedback = byId("preview-feedback");
     state.openPending = true;
     openBtn.disabled = true;
+    if (cardButton) {
+      cardButton.disabled = true;
+    }
     if (state.previewOpen) {
       setText(feedback, "Opening…");
     }
@@ -2528,16 +2641,16 @@
       }
       announce("Opened file.");
     } catch (err) {
-      if (err.kind === "network") {
-        return;
-      }
-      var msg = err.message || "Couldn’t open file.";
+      // A network failure already raised the connection banner; still replace
+      // "Opening…" so the card never looks busy forever.
+      var network = err.kind === "network";
+      var msg = network ? "Seekr isn’t responding. Reconnect, then try again." : (err.message || "Couldn’t open file.");
       if (state.previewOpen) {
         setText(feedback, msg);
       }
       if (statusEl) {
         setText(statusEl, msg);
-      } else if (!state.previewOpen) {
+      } else if (!state.previewOpen && !network) {
         var holder = byId("results-state");
         clear(holder);
         append(holder, notice("error", "Couldn’t open file", [msg]));
@@ -2546,6 +2659,9 @@
     } finally {
       state.openPending = false;
       openBtn.disabled = false;
+      if (cardButton) {
+        cardButton.disabled = false;
+      }
     }
   }
 
@@ -2660,7 +2776,7 @@
     renderWeekOptions();
     byId("query").focus();
     if (byId("query").value.trim()) {
-      runSearch();
+      runSearch({ supersede: true });
     }
   }
 
@@ -3480,7 +3596,8 @@
       return;
     }
 
-    if ((event.key === "ArrowDown" || event.key === "ArrowUp") && state.visibleHits.length && !isArrowBlockedTarget(target)) {
+    if ((event.key === "ArrowDown" || event.key === "ArrowUp") && state.visibleHits.length &&
+        !isArrowBlockedTarget(target) && !previewOwnsKeys(target)) {
       event.preventDefault();
       var delta = event.key === "ArrowDown" ? 1 : -1;
       var nextIndex;
@@ -3493,7 +3610,8 @@
       return;
     }
 
-    if (event.key === "Enter" && state.activeHitIndex >= 0 && state.activeHitIndex < state.visibleHits.length) {
+    if (event.key === "Enter" && state.activeHitIndex >= 0 && state.activeHitIndex < state.visibleHits.length &&
+        !previewOwnsKeys(target)) {
       var onHitCard = Boolean(target && target.classList && target.classList.contains("hit"));
       var interactive = Boolean(target && target.closest && target.closest("input, textarea, select, button, a, summary, [contenteditable]"));
       if (onHitCard || !interactive) {
@@ -3570,8 +3688,8 @@
       });
     });
     var rerunCourseSearch = function () {
-      if (state.searchShown && byId("query").value.trim()) {
-        runSearch();
+      if ((state.searchShown || state.searchInFlight) && byId("query").value.trim()) {
+        runSearch({ supersede: true });
       }
     };
     document.querySelectorAll('input[name="mode"]').forEach(function (radio) {
