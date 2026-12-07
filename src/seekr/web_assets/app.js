@@ -2354,13 +2354,18 @@
       byId("query").setAttribute("aria-expanded", "true");
     }
     updateActiveHitClasses();
-    if (state.lastLowConfidence) {
-      append(holder, notice("quiet", null, ["No exact word matches — showing closest semantic passages."],
+    // Quick search has room for one cue above its rows: spelling suggestions
+    // already explain a typo, so the exact-words cue is not stacked under them.
+    var spellingShown = !byId("did-you-mean").hidden;
+    if (state.lastLowConfidence && !(quickMode && spellingShown)) {
+      var cue = notice("quiet", null, ["No exact word matches — showing closest semantic passages."],
         [button("Try Exact words", "button-secondary low-confidence-retry", function () {
           setMode("keyword");
           state.forcedFromMode = null;
           runSearch();
-        })]));
+        })]);
+      cue.classList.add("low-confidence-notice");
+      append(holder, cue);
     }
 
     var took = formatTook(state.lastTookMs);

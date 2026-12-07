@@ -425,3 +425,10 @@ class StudyWiringStaticTests(unittest.TestCase):
         links = _css_block(self.css, ".quick-mode .did-you-mean .button")
         self.assertIn("min-height: 0", links)
         self.assertIn("padding: 0", links)
+
+    def test_quick_exact_words_cue_is_one_compact_line(self) -> None:
+        cue = _css_block(self.css, ".quick-mode .results-state .low-confidence-notice")
+        self.assertIn("white-space: nowrap", cue)
+        self.assertIn("display: flex", cue)
+        self.assertIn("min-height: 0", _css_block(self.css, ".quick-mode .low-confidence-notice .button"))
+        self.assertIn("!(quickMode && spellingShown)", self.js)

@@ -955,3 +955,26 @@ test("result cards show a material badge only when the hit has a type", async ()
   await quickType(quick, "alpha");
   assert.equal(quick.doc.getElementById("hit-list").querySelector(".hit-material").textContent, "Lab");
 });
+
+test("quick search never stacks the spelling bar and the exact-words cue", async () => {
+  const reply = () => ({hits:[hitNamed("plain.md", {highlights:[]})], took_ms:1,
+    did_you_mean:["parsing", "parking"]});
+  const quick = await boot({quick:true, search:reply});
+  await quickType(quick, "parxing");
+  assert.equal(quick.doc.getElementById("did-you-mean").hidden, false);
+  const holder = quick.doc.getElementById("results-state");
+  assert.ok(!holder.querySelector(".low-confidence-retry"), "the exact-words retry is not stacked");
+  assert.equal(holder.querySelectorAll(".notice").length, 0);
+
+  const lone = await boot({quick:true, search:() => ({...reply(), did_you_mean:[]})});
+  await quickType(lone, "parxing");
+  const cue = lone.doc.getElementById("results-state").querySelector(".low-confidence-notice");
+  assert.ok(cue, "without suggestions the exact-words cue still shows");
+  assert.ok(cue.querySelector(".low-confidence-retry"));
+
+  const main = await boot({search:reply});
+  await searchFor(main, "parxing");
+  assert.equal(main.doc.getElementById("did-you-mean").hidden, false);
+  assert.ok(main.doc.getElementById("results-state").querySelector(".low-confidence-retry"),
+    "the main page has room for both");
+});

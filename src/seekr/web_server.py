@@ -1269,8 +1269,11 @@ class WebRequestHandler(BaseHTTPRequestHandler):
         if name == "similar":
             assert body is not None
             similar_request = _validate_similar(body)
-            # Similarity has no typed words, so no spelling suggestions either.
-            similar_result = replace(backend.similar(similar_request), did_you_mean=None)
+            # The similar response is exactly {hits, took_ms}: there are no
+            # typed words to suggest spellings for and no spread groups.
+            similar_result = replace(
+                backend.similar(similar_request), spread=None, did_you_mean=None
+            )
             self._send_json(200, similar_result.to_dict())
             return route_label, 200
         if name == "shutdown":

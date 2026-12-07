@@ -335,22 +335,45 @@ def _similar(server, token: str, payload: dict[str, object]):
     )
 
 
-def test_http_similar_accepts_material_and_omits_did_you_mean() -> None:
+def test_http_similar_accepts_material_and_omits_did_you_mean(tmp_path: Path) -> None:
+    # A platform-absolute path, so path validation passes on every OS and the
+    # request reaches the material check.
+    source = str(tmp_path / "a.md")
     with running_server(FakeWebBackend()) as (server, backend):
         token = fetch_token(server)
-        response = _similar(server, token, {"path": "/n/a.md", "material": "Past paper"})
+        response = _similar(server, token, {"path": source, "material": "Past paper"})
         assert response.status == 200
         assert set(response.json()) == {"hits", "took_ms"}
         assert backend.calls[-1][1]["request"] == SimilarRequest(
-            path="/n/a.md", material="past_paper"
+            path=source, material="past_paper"
         )
 
 
+def test_http_similar_never_leaks_spread_or_did_you_mean(tmp_path: Path) -> None:
+    hit = HitDTO(
+        chunk_id=1, path=str(tmp_path / "b.md"), locator="", loc_start=0.0, snippet="s",
+        score=1.0, kind="markdown",
+    )
+    noisy = SearchResult(
+        hits=(hit,),
+        took_ms=2.5,
+        spread=({"module": "ml", "week": 1, "first": True, "chunk_ids": [1]},),
+        did_you_mean=("entropy",),
+    )
+    with running_server(FakeWebBackend(similar_result=noisy)) as (server, _backend):
+        token = fetch_token(server)
+        response = _similar(server, token, {"path": str(tmp_path / "a.md")})
+        assert response.status == 200
+        assert response.json() == {"hits": [hit.to_dict()], "took_ms": 2.5}
+
+
 @pytest.mark.parametrize("material", ["textbook", "", 3, ["lab"]])
-def test_http_similar_invalid_material_is_400_before_the_backend(material: object) -> None:
+def test_http_similar_invalid_material_is_400_before_the_backend(
+    tmp_path: Path, material: object
+) -> None:
     with running_server(FakeWebBackend()) as (server, backend):
         token = fetch_token(server)
-        response = _similar(server, token, {"path": "/n/a.md", "material": material})
+        response = _similar(server, token, {"path": str(tmp_path / "a.md"), "material": material})
         assert response.status == 400
         error = response.json()["error"]
         assert error["code"] == "invalid_request"
@@ -501,7 +524,7 @@ _QUICK_STUB = r"""
   var hits = names.map(function (name, i) {
     return {chunk_id: i + 1, path: "/course/machine-learning/week" + (i + 1) + "/" + name,
       locator: "p.12", loc_start: 12, kind: "pdf", module: "machine-learning", week: i + 1,
-      score: 1, highlights: [[0, 15]], material_type: types[i],
+      score: 1, highlights: __HIGHLIGHTS__, material_type: types[i],
       snippet: "backpropagation computes gradients layer by layer using the chain rule, " +
         "so every weight receives its share of the error signal from the output."};
   });
@@ -530,13 +553,14 @@ _QUICK_STUB = r"""
         return rect.top >= results.top - 0.5 && rect.bottom <= bottom + 0.5;
       }).length;
     var bar = document.getElementById("did-you-mean");
+    var notices = document.querySelectorAll("#results-state .notice").length;
     window.parent.document.title = "layout rows=" + complete + " bar=" + (bar.hidden ? "hidden" : "shown") +
-      " viewport=" + window.innerWidth + "x" + window.innerHeight;
+      " notices=" + notices + " viewport=" + window.innerWidth + "x" + window.innerHeight;
   }
   window.addEventListener("load", function () {
     setTimeout(function () {
       var query = document.getElementById("query");
-      query.value = "backpropogation";
+      query.value = "parxing";
       query.dispatchEvent(new Event("input", {bubbles: true}));
       setTimeout(measure, 1500);
     }, 500);
@@ -547,10 +571,18 @@ _QUICK_STUB = r"""
 
 @pytest.mark.slow
 @pytest.mark.parametrize(
-    "suggestions", [["backpropagation", "backpropagated", "backpropagating"], []]
+    ("suggestions", "highlighted"),
+    [
+        (["backpropagation", "backpropagated", "backpropagating"], True),
+        ([], True),
+        # A hybrid typo search: suggestions plus semantic hits with no exact
+        # word highlighted, which would also raise the low-confidence cue.
+        (["parsing", "parking"], False),
+        ([], False),
+    ],
 )
 def test_quick_search_keeps_five_rows_with_the_spelling_bar(
-    tmp_path: Path, suggestions: list[str]
+    tmp_path: Path, suggestions: list[str], highlighted: bool
 ) -> None:
     import http.server
     import re
@@ -581,7 +613,9 @@ def test_quick_search_keeps_five_rows_with_the_spelling_bar(
         ),
         "/quick": (page.encode(), "text/html"),
         "/layout-stub.js": (
-            _QUICK_STUB.replace("__SUGGESTIONS__", json.dumps(suggestions)).encode(),
+            _QUICK_STUB.replace("__SUGGESTIONS__", json.dumps(suggestions))
+            .replace("__HIGHLIGHTS__", "[[0, 15]]" if highlighted else "[]")
+            .encode(),
             "text/javascript",
         ),
         **{
@@ -634,9 +668,17 @@ def test_quick_search_keeps_five_rows_with_the_spelling_bar(
         thread.join(timeout=5.0)
         server.server_close()
         shutil.rmtree(profile, ignore_errors=True)
-    match = re.search(r"<title>layout rows=(\d+) bar=(\w+) viewport=(\d+)x(\d+)</title>", completed.stdout)
+    match = re.search(
+        r"<title>layout rows=(\d+) bar=(\w+) notices=(\d+) viewport=(\d+)x(\d+)</title>",
+        completed.stdout,
+    )
     assert match, completed.stderr[-2000:]
-    rows, bar, width, height = int(match[1]), match[2], int(match[3]), int(match[4])
-    assert (width, height) == (640, 420)
+    rows, bar, notices = int(match[1]), match[2], int(match[3])
+    assert (int(match[4]), int(match[5])) == (640, 420)
     assert bar == ("shown" if suggestions else "hidden")
-    assert rows >= 5, f"only {rows} complete quick-search rows fit 640x420 (spelling bar {bar})"
+    # Quick search never stacks the spelling bar and the exact-words cue.
+    assert notices == (0 if suggestions or highlighted else 1)
+    assert rows >= 5, (
+        f"only {rows} complete quick-search rows fit 640x420 "
+        f"(spelling bar {bar}, {notices} notices)"
+    )

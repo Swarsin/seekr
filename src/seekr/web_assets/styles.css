@@ -1821,3 +1821,34 @@ select:disabled {
   font-size: inherit;
   line-height: inherit;
 }
+/* Quick search shows the exact-words cue as one short line, so five
+   complete rows still fit a 640x420 window. */
+.quick-mode .results-state .low-confidence-notice {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  max-width: none;
+  margin-top: var(--space-1);
+  padding: var(--space-1) var(--space-2);
+  font-size: var(--step--2);
+  line-height: 1.25rem;
+  white-space: nowrap;
+}
+.quick-mode .low-confidence-notice .notice-body {
+  flex: 0 1 auto;
+  min-width: 0;
+  margin: 0;
+  font-size: inherit;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.quick-mode .low-confidence-notice .notice-actions {
+  flex: 0 0 auto;
+  margin: 0;
+}
+.quick-mode .low-confidence-notice .button {
+  min-height: 0;
+  padding: 0 var(--space-2);
+  font-size: inherit;
+  line-height: inherit;
+}

@@ -1013,7 +1013,8 @@ DTOs are frozen dataclasses with `to_dict()` methods:
   serializes to `{"hits": [...], "took_ms": number, "did_you_mean": [...]}`,
   omitting `"did_you_mean"` when it is `None` and including `"spread": [...]`
   only when `spread` is not `None`. The `POST /api/similar` route always
-  serializes its result with `did_you_mean=None`.
+  serializes its result with `spread=None` and `did_you_mean=None`, so its body
+  is exactly `{hits, took_ms}` whatever the backend returns.
 - `SimilarRequest(path, k=10, per_file=1, path_prefix=None, kind=None,
   since=None, module=None, week=None, material=None)`; the HTTP layer stores
   `material` in canonical form.
