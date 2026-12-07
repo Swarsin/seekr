@@ -259,6 +259,10 @@ def _load_pymupdf() -> ModuleType:
 
 def _extract_pdf(path: Path) -> ExtractionResult:
     pymupdf = _load_pymupdf()
+    pdf_errors = _PDF_ERRORS
+    native_error = getattr(getattr(pymupdf, "mupdf", None), "FzErrorBase", None)
+    if native_error is not None:
+        pdf_errors += (native_error,)
     # A failed open leaves PyMuPDF's half-built document (and its open file)
     # reachable from the error's traceback; on Windows that locks the file
     # for as long as the error lives.  Raise outside the handler, unchained.
@@ -270,7 +274,7 @@ def _extract_pdf(path: Path) -> ExtractionResult:
         raise
     except OSError as exc:
         failure = f"cannot read PDF {path}: {exc}"
-    except _PDF_ERRORS as exc:
+    except pdf_errors as exc:
         vanished = not path.exists()
         failure = f"could not open corrupt or unreadable PDF {path}: {exc}"
     if vanished:
@@ -280,14 +284,18 @@ def _extract_pdf(path: Path) -> ExtractionResult:
 
     units: list[ExtractedUnit] = []
     warnings: list[str] = []
+    read_errors: list[str] = []
     try:
         if getattr(document, "needs_pass", False):
             raise ExtractionError(f"encrypted PDF cannot be read: {path}")
         for number, page in enumerate(document, start=1):
             try:
                 page_text = (page.get_text("text") or "").strip()
-            except _PDF_ERRORS as exc:
-                raise ExtractionError(f"could not read page {number} of PDF {path}: {exc}") from exc
+            except pdf_errors as exc:
+                warning = f"page {number} could not be read: {exc}"
+                warnings.append(warning)
+                read_errors.append(warning)
+                continue
             if len(page_text.split()) < _MIN_PDF_PAGE_WORDS:
                 warnings.append(f"page {number} has no extractable text")
                 continue
@@ -298,11 +306,17 @@ def _extract_pdf(path: Path) -> ExtractionResult:
                     loc_start=float(number),
                 )
             )
-    except _PDF_ERRORS as exc:
+    except pdf_errors as exc:
         if not path.exists():
             raise FileNotFoundError(path) from exc
         raise ExtractionError(f"could not read PDF {path}: {exc}") from exc
     finally:
         document.close()
 
+    if not units and read_errors:
+        count = len(read_errors)
+        raise ExtractionError(
+            f"no text extracted from PDF {path} after {count} page read "
+            f"error{'s' if count != 1 else ''}: {read_errors[0]}"
+        )
     return ExtractionResult(units=units, warnings=warnings)

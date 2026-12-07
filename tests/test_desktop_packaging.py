@@ -1,10 +1,34 @@
 """Offline packaging checks: no freezing, models, network or external tools."""
 
+import ast
 import importlib.util
 import json
 from pathlib import Path
 
 import pytest
+
+
+def test_sidecar_excludes_tooling_and_keeps_runtime_packages():
+    spec = Path(__file__).resolve().parents[1] / "packaging/seekr_sidecar.spec"
+    tree = ast.parse(spec.read_text(encoding="utf-8"))
+    exclusions = {
+        node.targets[0].id: ast.literal_eval(node.value)
+        for node in tree.body
+        if isinstance(node, ast.Assign) and isinstance(node.targets[0], ast.Name)
+        and node.targets[0].id in {"EXCLUDED_PATHS", "EXCLUDED_MODULES"}
+    }
+    prefixes = tuple(exclusions["EXCLUDED_PATHS"])
+    modules = set(exclusions["EXCLUDED_MODULES"])
+    for name in (
+        "onnxruntime.transformers", "onnxruntime.quantization", "onnxruntime.tools",
+        "onnxruntime.backend", "onnxruntime.datasets", "hypothesis",
+    ):
+        assert name in modules
+        assert name.replace(".", "/") + "/" in prefixes
+    assert "pymupdf/mupdf-devel/" in prefixes
+    for name in ("PIL.Image", "seekr.demo_course", "snowballstemmer", "onnxruntime.capi"):
+        assert not any(name == mod or name.startswith(mod + ".") for mod in modules)
+        assert not (name.replace(".", "/") + "/").startswith(prefixes)
 
 
 def script(name):
