@@ -1,12 +1,13 @@
 """Tests for keyword query backoff and typo-tolerant query handling.
 
 Keyword retrieval answers in tiers, each in BM25 order: chunks containing
-every content term, then chunks containing any weighted content term.  Chunks
-that match only function words or terms FTS5 scores at zero (present in at
-least half of all chunks) fill leftover slots from a bounded read, so long
-conversational queries never rank the largest posting lists.  When a keyword
-query matches nothing, the searcher looks for a close spelling in the index
-vocabulary.
+every content term, then chunks containing any content term that is not too
+frequent to rank by.  Chunks that match only function words or frequent terms
+(found in at least half of the chunks of a small index, or a third of a large
+one) fill leftover slots from a bounded read, so the largest posting lists are
+never ranked.  All tiers of one search read the same snapshot of the index.
+When a keyword query matches nothing, the searcher looks for a close spelling
+in the index vocabulary; tokens too long to be words are left alone.
 
 Everything here runs on the stdlib SQLite FTS5 build with a stand-in vector
 table, except the hybrid test, which needs numpy and sqlite-vec.
@@ -17,10 +18,14 @@ from __future__ import annotations
 import contextlib
 import dataclasses
 import importlib.util
+import itertools
 import math
+import random
 import sqlite3
 import tempfile
+import time
 import unittest
+from collections.abc import Callable, Iterator
 from pathlib import Path
 from typing import Any
 from unittest import mock
@@ -177,6 +182,80 @@ class _RecordingConnection:
         ]
 
 
+class _FinishedRows:
+    """The rows of a statement that has already run to its end."""
+
+    def __init__(self, rows: list[Any]) -> None:
+        self._rows = iter(rows)
+
+    def __iter__(self) -> Iterator[Any]:
+        return self._rows
+
+    def fetchone(self) -> Any:
+        return next(self._rows, None)
+
+    def fetchall(self) -> list[Any]:
+        return list(self._rows)
+
+
+class _InterruptedConnection:
+    """Forward to a real connection and step in once, after a chosen statement.
+
+    The first statement containing ``marker`` is read to its end before
+    ``action`` runs, so the action falls between two statements, the way a
+    write from another process does.  Rows returned by ``action`` replace the
+    statement's own.
+    """
+
+    def __init__(
+        self,
+        conn: sqlite3.Connection,
+        marker: str,
+        action: Callable[[], list[Any] | None],
+    ) -> None:
+        self._conn = conn
+        self._marker = marker
+        self._action: Callable[[], list[Any] | None] | None = action
+
+    def execute(self, sql: str, parameters: Any = ()) -> Any:
+        cursor = self._conn.execute(sql, parameters)
+        if self._action is None or self._marker not in " ".join(sql.split()):
+            return cursor
+        rows = cursor.fetchall()
+        cursor.close()
+        action, self._action = self._action, None
+        replaced = action()
+        return _FinishedRows(rows if replaced is None else replaced)
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._conn, name)
+
+
+def _plain_distance(left: str, right: str) -> int:
+    """Optimal-string-alignment distance from the textbook table, no shortcuts."""
+    table = [[0] * (len(right) + 1) for _ in range(len(left) + 1)]
+    for row in range(len(left) + 1):
+        table[row][0] = row
+    for column in range(len(right) + 1):
+        table[0][column] = column
+    for row in range(1, len(left) + 1):
+        for column in range(1, len(right) + 1):
+            cost = min(
+                table[row - 1][column] + 1,
+                table[row][column - 1] + 1,
+                table[row - 1][column - 1] + (left[row - 1] != right[column - 1]),
+            )
+            if (
+                row > 1
+                and column > 1
+                and left[row - 1] == right[column - 2]
+                and left[row - 2] == right[column - 1]
+            ):
+                cost = min(cost, table[row - 2][column - 2] + 1)
+            table[row][column] = cost
+    return table[-1][-1]
+
+
 @unittest.skipUnless(_HAS_FTS5, "SQLite was not built with FTS5")
 class _FtsStoreTestCase(unittest.TestCase):
     def setUp(self) -> None:
@@ -229,11 +308,26 @@ class _FtsStoreTestCase(unittest.TestCase):
         partial = [pair for pair in self.plain(any_query, 5000) if pair[0] not in strict_ids]
         return strict + partial
 
+    def add_large_corpus(self, extra: dict[str, Any]) -> None:
+        """Add 1,200 chunks; ``extra`` maps a word to the chunk numbers holding it."""
+        texts = []
+        for index in range(1200):
+            words = [f"filler{index}"]
+            words.extend(word for word, where in extra.items() if where(index))
+            texts.append(" ".join(words))
+        self.add(*texts)
+
     def record(self) -> _RecordingConnection:
         recording = _RecordingConnection(self.store._conn)
         self.store._conn = recording  # type: ignore[assignment]
         self.addCleanup(setattr, self.store, "_conn", recording._conn)
         return recording
+
+    def interrupt(self, marker: str, action: Callable[[], list[Any] | None]) -> None:
+        """Run ``action`` once, right after the first statement holding ``marker``."""
+        real = self.store._conn
+        self.store._conn = _InterruptedConnection(real, marker, action)  # type: ignore[assignment]
+        self.addCleanup(setattr, self.store, "_conn", real)
 
     def searcher(self) -> Searcher:
         return Searcher(self.store, _KeywordOnlyEmbedder())
@@ -485,17 +579,8 @@ class ContentTermTests(_FtsStoreTestCase):
             sorted(f"gradient descent topic{index} {padding}" for index in range(3)),
         )
 
-    def _add_large_corpus(self, extra: dict[str, Any]) -> None:
-        """Add 1,200 chunks; ``extra`` maps a word to the chunk numbers holding it."""
-        texts = []
-        for index in range(1200):
-            words = [f"filler{index}"]
-            words.extend(word for word, where in extra.items() if where(index))
-            texts.append(" ".join(words))
-        self.add(*texts)
-
     def test_mid_frequency_terms_are_screened_instead_of_counted(self) -> None:
-        self._add_large_corpus(
+        self.add_large_corpus(
             {
                 "often": lambda index: index % 5 == 0,
                 "mostly": lambda index: index % 3 != 0,
@@ -521,7 +606,7 @@ class ContentTermTests(_FtsStoreTestCase):
         )
 
     def test_a_term_dense_only_at_the_start_keeps_its_weight(self) -> None:
-        self._add_large_corpus(
+        self.add_large_corpus(
             {
                 "early": lambda index: index < 300,
                 "needle": lambda index: index in (10, 500, 900),
@@ -540,7 +625,7 @@ class ContentTermTests(_FtsStoreTestCase):
         )
 
     def test_a_frequent_term_sparse_at_the_start_is_still_ranked_exactly(self) -> None:
-        self._add_large_corpus(
+        self.add_large_corpus(
             {
                 "late": lambda index: index >= 420,
                 "needle": lambda index: index in (10, 500, 900),
@@ -556,6 +641,92 @@ class ContentTermTests(_FtsStoreTestCase):
         self.assertGreater(len(self.plain('"late"', 5000)), 600)
         self.assertEqual(hits, tiers[:20])
         self.assertEqual(recording.exact_counts(), [])
+
+    def test_a_term_in_much_of_a_large_index_is_not_ranked(self) -> None:
+        self.add_large_corpus(
+            {
+                "wide": lambda index: index % 20 < 9,
+                "needle": lambda index: index in (10, 500, 900),
+            }
+        )
+        match_query = fts_query("wide needle")
+        both = self.plain('"wide" AND "needle"', 20)
+        needle = self.plain('"needle"', 20)
+        # Premise: the term is in under half of the chunks, so FTS5 gives it
+        # weight and a plain any-term query would rank all of its chunks.
+        self.assertEqual(len(self.plain('"wide"', 5000)), 540)
+        recording = self.record()
+
+        hits = self.store.keyword_search(match_query, 20)
+
+        self.assertEqual(recording.ranked_matches(), ['"wide" AND "needle"', '"needle"'])
+        # Its chunks are counted no further than a third of the index and
+        # only fill leftover slots, from a bounded read.
+        self.assertEqual(
+            [
+                parameters
+                for sql, parameters in recording.statements
+                if "count(*)" in sql and "MATCH" in sql and "rowid <=" not in sql
+            ],
+            [('"wide"', 400)],
+        )
+        self.assertEqual(
+            [
+                parameters
+                for sql, parameters in recording.statements
+                if "bm25(chunks_fts)" in sql and "ORDER BY" not in sql
+            ],
+            [('"wide"', 23)],
+        )
+        self.assertEqual(len(both), 2)
+        self.assertEqual(hits[:2], both)
+        both_ids = {chunk_id for chunk_id, _ in both}
+        self.assertEqual(hits[2:3], [pair for pair in needle if pair[0] not in both_ids])
+        self.assertEqual(len(hits), 20)
+        self.assertTrue(all(" wide" in text for text in self.texts(hits[3:])))
+
+    def test_an_evenly_spread_term_is_never_both_counted_and_ranked(self) -> None:
+        # One term just under a third of the index, one between a third and
+        # the density that gets a term counted.
+        for share in (16, 18):
+            with self.subTest(share=share):
+                self.add_large_corpus(
+                    {
+                        "spread": lambda index, share=share: index % 50 < share,
+                        "needle": lambda index: index in (10, 500, 900),
+                    }
+                )
+                match_query = fts_query("spread needle")
+                tiers = self._tiers('"spread" AND "needle"', match_query)
+                recording = _RecordingConnection(self.store._conn)
+                self.store._conn = recording  # type: ignore[assignment]
+                try:
+                    hits = self.store.keyword_search(match_query, 20)
+                finally:
+                    self.store._conn = recording._conn
+
+                self.assertEqual(hits, tiers[:20])
+                self.assertEqual(recording.exact_counts(), [])
+                self.assertEqual(
+                    recording.ranked_matches(),
+                    ['"spread" AND "needle"', '"spread" OR "needle"'],
+                )
+                self.store.delete_document(f"/notes/doc{self._documents:04d}.md")
+
+    def test_a_small_index_ranks_every_term_found_in_under_half_of_it(self) -> None:
+        for index in range(40):
+            self.add(f"filler{index} wide" if index % 20 < 9 else f"filler{index}")
+        self.add("needle alone")
+        match_query = fts_query("wide needle")
+        expected = self.plain(match_query, 50)
+        recording = self.record()
+
+        hits = self.store.keyword_search(match_query, 50)
+
+        self.assertEqual(hits, expected)
+        self.assertEqual(
+            recording.ranked_matches(), ['"wide" AND "needle"', '"wide" OR "needle"']
+        )
 
     def test_function_word_matches_fill_slots_after_content_matches(self) -> None:
         padding = " ".join(f"pad{index}" for index in range(40))
@@ -590,7 +761,12 @@ class ContentTermTests(_FtsStoreTestCase):
             recording.ranked_matches(), ['"fix" AND "zzzqx"', '"fix" OR "zzzqx"']
         )
         self.assertEqual(recording.counted_matches(), ['"fix"', '"zzzqx"'])
-        self.assertEqual(len(recording.statements), 6)
+        # Six reads, inside the one transaction that gives them a shared view.
+        self.assertEqual(
+            [sql for sql, _ in (recording.statements[0], recording.statements[-1])],
+            ["BEGIN", "COMMIT"],
+        )
+        self.assertEqual(len(recording.statements), 8)
 
     def test_function_word_filler_is_a_bounded_read(self) -> None:
         for index in range(40):
@@ -663,6 +839,77 @@ class ContentTermTests(_FtsStoreTestCase):
         self.assertEqual(
             self.texts(hits), ["gradient descent", "what is it", "it is what it is"]
         )
+
+
+class SnapshotTests(_FtsStoreTestCase):
+    """Every tier of one search reads the index as it was when the search began."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.add_large_corpus(
+            {
+                "often": lambda index: index % 5 == 0,
+                "mostly": lambda index: index % 3 != 0,
+                "needle": lambda index: index in (10, 500, 900),
+            }
+        )
+        self.match_query = fts_query("often mostly needle")
+        self.expected = self._tiers(
+            '"often" AND "mostly" AND "needle"', self.match_query
+        )[:20]
+
+    def test_chunks_deleted_by_another_writer_mid_search_do_not_break_it(self) -> None:
+        writer = Store(self.db_path, "test/model", 8)
+        self.addCleanup(writer.close)
+        # Every chunk goes away between counting the chunks and looking up
+        # where the oldest ones end.
+        self.interrupt(
+            "SELECT count(*) FROM chunks",
+            lambda: writer.delete_document("/notes/doc0001.md"),
+        )
+
+        hits = self.store.keyword_search(self.match_query, 20)
+
+        self.assertEqual(hits, self.expected)
+        self.assertEqual(self.store.keyword_search(self.match_query, 20), [])
+
+    def test_a_missing_boundary_chunk_does_not_break_the_search(self) -> None:
+        self.interrupt("LIMIT 1 OFFSET", list)
+
+        self.assertEqual(self.store.keyword_search(self.match_query, 20), self.expected)
+
+    def test_the_tiers_of_one_search_share_a_read_transaction(self) -> None:
+        recording = self.record()
+
+        self.store.keyword_search(self.match_query, 20)
+
+        statements = [sql for sql, _ in recording.statements]
+        self.assertGreater(len(statements), 4)
+        self.assertEqual((statements[0], statements[-1]), ("BEGIN", "COMMIT"))
+        self.assertTrue(all("chunks" in sql for sql in statements[1:-1]), statements)
+
+    def test_a_search_inside_a_transaction_reads_its_snapshot(self) -> None:
+        with self.store.transaction():
+            recording = self.record()
+            hits = self.store.keyword_search(self.match_query, 20)
+            statements = [sql for sql, _ in recording.statements]
+
+        self.assertEqual(hits, self.expected)
+        self.assertTrue(all("chunks" in sql for sql in statements), statements)
+
+    def test_a_failed_search_leaves_no_transaction_open(self) -> None:
+        connection = self.store._conn
+
+        def fail() -> None:
+            raise sqlite3.OperationalError("disk I/O error")
+
+        self.interrupt("SELECT count(*) FROM chunks", fail)
+
+        with self.assertRaises(sqlite3.OperationalError):
+            self.store.keyword_search(self.match_query, 20)
+
+        self.assertFalse(connection.in_transaction)
+        self.assertEqual(self.store.keyword_search(self.match_query, 20), self.expected)
 
 
 class AdversarialQueryTests(_FtsStoreTestCase):
@@ -973,6 +1220,38 @@ class TypoSuggestionTests(_FtsStoreTestCase):
         self.assertEqual(outcome.did_you_mean, ("parsing",))
         self.assertIsNone(outcome.corrected_query)
 
+    def test_a_very_long_word_is_not_respelt(self) -> None:
+        # Two indexed tokens far longer than any word.  The typed one is a
+        # single edit from the first and shares only its start with the second.
+        indexed = "ab" * 692
+        self.add(f"{indexed} ab{'ba' * 691}")
+        typed = indexed[:-1] + "x"
+        scanned = self._counting(self.store, "index_terms")
+        compared = self._counting(search_module, "_edit_distance")
+        probed = self._counting(self.store, "first_matches")
+
+        outcome = self.outcome(typed)
+
+        self.assertEqual(outcome.hits, [])
+        self.assertEqual(outcome.did_you_mean, ())
+        self.assertEqual((scanned, compared, probed), ([], [], []))
+
+    def test_only_words_of_a_plausible_length_are_respelt(self) -> None:
+        at_the_cap = "gradient" * 6
+        over_the_cap = "momentum" * 6 + "s"
+        self.add(f"{at_the_cap} first")
+        self.add(f"{over_the_cap} second")
+        self.assertEqual((len(at_the_cap), len(over_the_cap)), (48, 49))
+
+        respelt = self.outcome(at_the_cap[:20] + "x" + at_the_cap[21:])
+        left_alone = self.outcome(over_the_cap[:20] + "x" + over_the_cap[21:])
+
+        self.assertEqual(respelt.did_you_mean, (at_the_cap,))
+        self.assertEqual(respelt.corrected_query, at_the_cap)
+        self.assertEqual(len(respelt.hits), 1)
+        self.assertEqual(left_alone.did_you_mean, ())
+        self.assertEqual(left_alone.hits, [])
+
     def test_long_queries_are_only_looked_up_so_far(self) -> None:
         probed = self._counting(self.store, "first_matches")
 
@@ -1032,6 +1311,65 @@ class TypoSuggestionTests(_FtsStoreTestCase):
         self.assertEqual(self.store.first_matches('"unterminated', 3), [])
         self.assertEqual(self.store.first_matches('"unrelated"', 0), [])
         self.assertEqual(self.store.first_matches("", 3), [])
+
+
+class EditDistanceTests(unittest.TestCase):
+    @staticmethod
+    def _pairs() -> Iterator[tuple[str, str]]:
+        short = [
+            "".join(letters)
+            for size in range(6)
+            for letters in itertools.product("ab", repeat=size)
+        ]
+        yield from itertools.product(short, repeat=2)
+        rng = random.Random(7)
+        for _ in range(300):
+            left = "".join(rng.choice("abc") for _ in range(rng.randint(6, 14)))
+            right = left
+            for _ in range(rng.randint(0, 4)):
+                at = rng.randrange(len(right) + 1)
+                right = rng.choice(
+                    (
+                        right[:at] + rng.choice("abc") + right[at:],
+                        right[:at] + rng.choice("abc") + right[at + 1 :],
+                        right[:at] + right[at + 1 :],
+                        right[:at] + right[at : at + 2][::-1] + right[at + 2 :],
+                    )
+                )
+            yield left, right
+
+    def test_distances_agree_with_the_textbook_table(self) -> None:
+        for left, right in self._pairs():
+            exact = [_plain_distance(left, right[:cut]) for cut in range(len(right) + 1)]
+            closest = min(exact)
+            for limit in (1, 2, 3):
+                where = f"{left!r} against {right!r} within {limit}"
+                self.assertEqual(
+                    search_module._edit_distance(left, right, limit),
+                    min(exact[-1], limit + 1),
+                    where,
+                )
+                distances = search_module._prefix_distances(left, right, limit)
+                self.assertEqual(distances, {cut: exact[cut] for cut in distances}, where)
+                if closest <= limit:
+                    self.assertEqual(
+                        sorted(cut for cut, edits in distances.items() if edits == closest),
+                        [cut for cut, edits in enumerate(exact) if edits == closest],
+                        where,
+                    )
+
+    def test_comparing_long_words_takes_time_in_proportion_to_their_length(self) -> None:
+        left, right = "ab" * 2000, "ba" * 2000
+
+        started = time.monotonic()
+        edits = search_module._edit_distance(left, right, 2)
+        elapsed = time.monotonic() - started
+
+        self.assertEqual(edits, 2)
+        self.assertLess(elapsed, 0.5, f"took {elapsed:.2f}s")
+
+    def test_a_far_longer_word_is_rejected_without_being_compared(self) -> None:
+        self.assertEqual(search_module._prefix_distances("ab" * 2000, "abx", 3), {})
 
 
 class _MinimalStore:

@@ -52,11 +52,17 @@ _FUNCTION_WORDS = frozenset(
 _MATCH_COUNT_SQL = (
     "SELECT count(*) FROM (SELECT 1 FROM chunks_fts WHERE chunks_fts MATCH ? LIMIT ?)"
 )
-# Counting a frequent term to the halfway mark reads half of the index.  On a
-# large index a term is first counted among the oldest chunks only, and the
-# long count is kept for terms that are dense there.
+# Counting a frequent term reads its posting list up to the mark that makes
+# it frequent.  On a large index a term is first counted among the oldest
+# chunks only, and the long count is kept for terms that are dense there.
 _SCREEN_CHUNKS = 512
 _SCREEN_DENSE_SHARE = 0.4
+# On a large index a term found in one chunk out of this many is too frequent
+# to rank any-term matches by: its posting list is most of the cost of ranking
+# them, and it has little weight left to rank with.  The mark is lower than
+# the density the screen asks for, so the long count of an evenly spread term
+# ends at the mark instead of being followed by a ranking of the same list.
+_FREQUENT_ONE_IN = 3
 _SCREEN_END_SQL = "SELECT id FROM chunks ORDER BY id LIMIT 1 OFFSET ?"
 _SCREEN_COUNT_SQL = "SELECT count(*) FROM chunks_fts WHERE chunks_fts MATCH ? AND rowid <= ?"
 # A connection-local view of the FTS index terms.  It lives in the temp schema,
@@ -1253,8 +1259,9 @@ class Store:
 
         A query made only of quoted words joined by ``OR`` is answered in
         tiers: chunks containing every content term come first, in BM25 order,
-        and any-term matches only fill the slots those leave.  Any other MATCH
-        expression runs exactly as written.
+        and any-term matches only fill the slots those leave.  The tiers read
+        one snapshot of the index, so a concurrent writer cannot change it
+        between them.  Any other MATCH expression runs exactly as written.
         """
         if limit <= 0 or not isinstance(match_query, str) or not match_query.strip():
             return []
@@ -1275,11 +1282,27 @@ class Store:
                     return self._ranked_matches(
                         conn, match_query, int(limit), clause, filter_params
                     )
-                return self._tiered_matches(conn, terms, int(limit), clause, filter_params)
+                with self._read_snapshot(conn):
+                    return self._tiered_matches(
+                        conn, terms, int(limit), clause, filter_params
+                    )
             except sqlite3.OperationalError as exc:
                 if _is_match_syntax_error(exc):
                     return []
                 raise
+
+    @contextmanager
+    def _read_snapshot(self, conn: sqlite3.Connection) -> Iterator[None]:
+        """Show every statement in the block the same committed index.
+
+        A transaction that is already open provides that; otherwise a read
+        transaction is held for the block.
+        """
+        if conn.in_transaction:
+            yield
+        else:
+            with self.transaction():
+                yield
 
     @staticmethod
     def _ranked_matches(
@@ -1321,37 +1344,44 @@ class Store:
         return [(int(row[0]), float(row[1])) for row in rows]
 
     @staticmethod
-    def _zero_weight_terms(conn: sqlite3.Connection, terms: Iterable[str]) -> set[str]:
-        """Return the (lowercased) terms found in at least half of all chunks.
+    def _frequent_terms(conn: sqlite3.Connection, terms: Iterable[str]) -> set[str]:
+        """Return the (lowercased) terms too frequent to rank any-term matches by.
 
-        FTS5 clamps the BM25 inverse document frequency of such a term to
-        ``1e-6``, so it cannot change a ranking.  Counting stops at the
-        halfway mark, which costs far less than ranking the same posting list.
-        A term that is sparse among the oldest chunks of a large index is not
-        counted at all: it keeps its weight, which is always exact.
+        On an index of up to ``2 * _SCREEN_CHUNKS`` chunks these are the terms
+        found in at least half of all chunks.  FTS5 clamps their BM25 inverse
+        document frequency to ``1e-6``, so leaving them out cannot change a
+        ranking.  On a larger index the mark is one chunk in
+        ``_FREQUENT_ONE_IN``.
+
+        Counting stops at the mark.  On a large index only a term that is
+        dense among the oldest chunks is counted at all; any other term is
+        ranked, which is always exact.
         """
         total = int(conn.execute("SELECT count(*) FROM chunks").fetchone()[0])
-        half = (total + 1) // 2
-        zero_weight: set[str] = set()
-        if half <= 0:
-            return zero_weight
+        mark = (total + 1) // 2
+        frequent: set[str] = set()
+        if mark <= 0:
+            return frequent
         screen_end: int | None = None
-        if half > _SCREEN_CHUNKS:
+        if mark > _SCREEN_CHUNKS:
+            mark = -(-total // _FREQUENT_ONE_IN)
             row = conn.execute(_SCREEN_END_SQL, (_SCREEN_CHUNKS - 1,)).fetchone()
-            screen_end = int(row[0])
+            # Without a boundary chunk every term gets the long count.
+            if row is not None:
+                screen_end = int(row[0])
         for term in dict.fromkeys(terms):
             key = term.lower()
-            if key in zero_weight:
+            if key in frequent:
                 continue
             phrase = f'"{term}"'
             if screen_end is not None:
                 row = conn.execute(_SCREEN_COUNT_SQL, (phrase, screen_end)).fetchone()
                 if int(row[0]) < _SCREEN_CHUNKS * _SCREEN_DENSE_SHARE:
                     continue
-            row = conn.execute(_MATCH_COUNT_SQL, (phrase, half)).fetchone()
-            if int(row[0]) >= half:
-                zero_weight.add(key)
-        return zero_weight
+            row = conn.execute(_MATCH_COUNT_SQL, (phrase, mark)).fetchone()
+            if int(row[0]) >= mark:
+                frequent.add(key)
+        return frequent
 
     def _tiered_matches(
         self,
@@ -1367,8 +1397,9 @@ class Store:
         displaces their rows:
 
         1. chunks with every content term, in BM25 order;
-        2. chunks with any weighted content term, in BM25 order;
-        3. chunks that match only function words or zero-weight terms.
+        2. chunks with any content term that is not too frequent to rank by,
+           in BM25 order;
+        3. chunks that match only function words or frequent terms.
 
         Function words count as content when the query has nothing else.
         The last tier is never ranked as a whole: a bounded number of rows is
@@ -1396,8 +1427,8 @@ class Store:
                     rows.append((chunk_id, score))
             return len(rows) >= limit
 
-        zero_weight = self._zero_weight_terms(conn, content) if content else set()
-        weighted = [term for term in content if term.lower() not in zero_weight]
+        frequent = self._frequent_terms(conn, content) if content else set()
+        weighted = [term for term in content if term.lower() not in frequent]
         if weighted and fill(
             self._ranked_matches(
                 conn, _join_terms(weighted, "OR"), limit, clause, filter_params

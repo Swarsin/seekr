@@ -49,8 +49,10 @@ _CANDIDATES_PER_K = 5
 _RERANK_CANDIDATES = 30
 
 # Spelling suggestions.  Short words have too many one-edit neighbours to be
-# worth guessing at, and only long words are allowed a second edit.
+# worth guessing at, and only long words are allowed a second edit.  A token
+# longer than any word (an identifier, a hash, pasted data) is not a typo.
 _TYPO_MIN_LENGTH = 4
+_TYPO_MAX_LENGTH = 48
 _TYPO_AUTO_MIN_LENGTH = 5
 _TYPO_TWO_EDIT_LENGTH = 8
 _TYPO_MIN_SHARED_PREFIX = 2
@@ -281,8 +283,13 @@ def _fold(word: str) -> str:
 def _prefix_distances(left: str, right: str, limit: int) -> dict[int, int]:
     """Map ``cut`` to the edit distance between *left* and ``right[:cut]``.
 
-    Only distances up to ``limit`` are reported.  An edit is an insertion, a
-    deletion, a substitution or a swap of two neighbouring characters.
+    Only distances up to ``limit`` are reported, for the cuts that keep the
+    characters both words start with.  An edit is an insertion, a deletion, a
+    substitution or a swap of two neighbouring characters.
+
+    The work grows with the length of the words, not with its square: a cell
+    of the comparison table more than ``limit`` columns away from its row
+    number is always beyond ``limit``, so only that band is filled in.
     """
     shared = 0
     for left_char, right_char in zip(left, right):
@@ -291,30 +298,45 @@ def _prefix_distances(left: str, right: str, limit: int) -> dict[int, int]:
         shared += 1
     left = left[shared:]
     right = right[shared : shared + len(left) + limit]
+    if len(left) > len(right) + limit:
+        return {}
 
-    before_previous: list[int] = []
-    previous = list(range(len(right) + 1))
+    # A row keeps the columns ``row - limit`` to ``row + limit``; ``slot`` is
+    # the place of a column in that band.  Anything outside it is ``beyond``.
+    width = 2 * limit + 1
+    beyond = limit + 1
+    before_previous = [beyond] * width
+    previous = [beyond] * limit + list(range(limit + 1))
     for row, left_char in enumerate(left, start=1):
-        current = [row]
-        for column, right_char in enumerate(right, start=1):
-            cost = min(
-                previous[column] + 1,
-                current[column - 1] + 1,
-                previous[column - 1] + (left_char != right_char),
-            )
+        current = [beyond] * width
+        first = row - limit
+        if first <= 0:
+            current[-first] = row
+            first = 1
+        for column in range(first, min(len(right), row + limit) + 1):
+            slot = column - row + limit
+            right_char = right[column - 1]
+            cost = previous[slot] + (left_char != right_char)
+            if slot + 1 < width and previous[slot + 1] < cost:
+                cost = previous[slot + 1] + 1
+            if slot and current[slot - 1] < cost:
+                cost = current[slot - 1] + 1
             if (
                 row > 1
                 and column > 1
+                and before_previous[slot] < cost
                 and left_char == right[column - 2]
                 and left[row - 2] == right_char
             ):
-                cost = min(cost, before_previous[column - 2] + 1)
-            current.append(cost)
+                cost = before_previous[slot] + 1
+            current[slot] = cost
         if min(current) > limit:
             return {}
         before_previous, previous = previous, current
     return {
-        shared + column: edits for column, edits in enumerate(previous) if edits <= limit
+        shared + column: edits
+        for column, edits in enumerate(previous, start=len(left) - limit)
+        if 0 <= column <= len(right) and edits <= limit
     }
 
 
@@ -322,6 +344,14 @@ def _edit_distance(left: str, right: str, limit: int) -> int:
     """Return the edit distance between two words, or ``limit + 1`` beyond it."""
     if abs(len(left) - len(right)) > limit:
         return limit + 1
+    # What both words end with costs no edit, like what they start with.
+    ending = 0
+    for left_char, right_char in zip(reversed(left), reversed(right)):
+        if left_char != right_char:
+            break
+        ending += 1
+    if ending:
+        left, right = left[:-ending], right[:-ending]
     return _prefix_distances(left, right, limit).get(len(right), limit + 1)
 
 
@@ -489,10 +519,13 @@ def _spelling_suggestions(store: Store, query: str) -> tuple[tuple[str, ...], st
     for match in itertools.islice(_TOKEN_RE.finditer(query), _TYPO_MAX_QUERY_WORDS):
         if len(unknown) >= _TYPO_MAX_WORDS:
             break
-        word = _fold(match.group())
-        if len(word) < _TYPO_MIN_LENGTH or not word.isalpha():
+        token = match.group()
+        if len(token) > _TYPO_MAX_LENGTH:
             continue
-        if not store.first_matches(f'"{match.group()}"', 1):
+        word = _fold(token)
+        if not _TYPO_MIN_LENGTH <= len(word) <= _TYPO_MAX_LENGTH or not word.isalpha():
+            continue
+        if not store.first_matches(f'"{token}"', 1):
             unknown.append(match)
 
     replaced: list[tuple[re.Match[str], list[tuple[str, int, bool]], bool]] = []
