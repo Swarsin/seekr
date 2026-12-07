@@ -26,11 +26,20 @@ PyInstaller's
 one-directory output retains native libraries and packaged UI/demo resources.
 Build separately on Windows x64, macOS arm64 and macOS x86_64.
 
+`seekr_sidecar.spec` leaves out `hf_xet` (a download client the sidecar never
+uses) and PyMuPDF's optional `layout` ML models (~52 MB); seekr only reads PDF
+text and renders page previews. PIL must stay: python-pptx imports it
+unconditionally, and without it every `.pptx` fails to index. The size gate
+counts each file once, ignoring symlinks and repeated hard links, so
+PyInstaller's macOS library links are not counted twice.
+
 The smoke script uses an explicit temporary config/index, empty Hugging Face
 cache and `SEEKR_STATE_DIR` (an explicit state-directory override, supported on
 all platforms). No owner discovery/config/index is used. It requires a `ready`
-handshake at the current package version, indexes/searches the demo course,
-closes stdin, and checks process/discovery cleanup. It never logs the token.
+handshake at the current package version, indexes/searches the demo course
+with zero extraction errors, checks that each real PDF, DOCX and PPTX in it is
+found by a keyword unique to that file, closes stdin, and checks
+process/discovery cleanup. It never logs the token.
 
 Run the hard 500 MB gate against each **installer**, not the aggregate of all
 installers. The target is <=300 MB. Measured bundle/installer sizes, real frozen
