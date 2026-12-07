@@ -22,6 +22,9 @@ __all__ = [
     "LIMITS",
     "MODEL_STATES",
     "NO_SERVICE",
+    "TOPICS_TOP_K_DEFAULT",
+    "TOPICS_TOP_K_MAX",
+    "TOPICS_TOP_K_MIN",
     "ApiError",
     "CourseModuleDTO",
     "CourseView",
@@ -34,8 +37,14 @@ __all__ = [
     "SearchResult",
     "SimilarRequest",
     "StatusView",
+    "TopicsView",
     "WebBackend",
+    "WeekTopicDTO",
 ]
+
+PIN_QUERY_CHARS = 200
+PINS_MAX = 50
+
 
 #: Frozen request/retention limits.  ``GET /api/session`` returns exactly these keys.
 LIMITS: dict[str, int] = {
@@ -59,6 +68,7 @@ ERROR_STATUS: dict[str, int] = {
     "invalid_request": 400,
     "invalid_root": 400,
     "roots_limit": 400,
+    "pins_limit": 409,
     "no_roots": 400,
     "forbidden": 403,
     "not_found": 404,
@@ -84,14 +94,16 @@ MODEL_STATES: tuple[str, ...] = ("unchecked", "loading", "ready", "unavailable")
 JOB_OPERATIONS: tuple[str, ...] = ("model_check", "index", "download")
 JOB_STATES: tuple[str, ...] = ("running", "succeeded", "partial", "failed")
 LANES: tuple[str, ...] = ("idle", "search", "model_check", "index", "download")
-ASSET_ALLOWLIST: tuple[str, ...] = ("/", "/index.html", "/styles.css", "/app.js")
+ASSET_ALLOWLIST: tuple[str, ...] = ("/", "/index.html", "/quick", "/styles.css", "/app.js", "/flows.js")
 
 #: Exact MIME types for the packaged asset allowlist.
 ASSET_MIME_TYPES: dict[str, str] = {
     "/": "text/html; charset=utf-8",
     "/index.html": "text/html; charset=utf-8",
+    "/quick": "text/html; charset=utf-8",
     "/styles.css": "text/css; charset=utf-8",
     "/app.js": "text/javascript; charset=utf-8",
+    "/flows.js": "text/javascript; charset=utf-8",
 }
 
 SearchMode = Literal["keyword", "vector", "hybrid"]
@@ -149,6 +161,7 @@ class HitDTO:
     location: str = ""
     posix_location: str = ""
     explain: dict[str, object] | None = None
+    material_type: str | None = None
 
     def to_dict(self) -> dict[str, object]:
         payload: dict[str, object] = {
@@ -164,6 +177,7 @@ class HitDTO:
             "highlights": [[int(a), int(b)] for a, b in self.highlights],
             "location": self.location,
             "posix_location": self.posix_location,
+            "material_type": self.material_type,
         }
         if self.explain is not None:
             payload["explain"] = dict(self.explain)
@@ -186,13 +200,15 @@ class SearchRequest:
     spread: bool = False
     rerank: bool = False
     explain: bool = False
+    material: str | None = None
 
     def to_query_kwargs(self) -> dict[str, object]:
         """Map the wire field ``path`` to ``get_hits``'s ``path_prefix``.
 
         The caller chooses ``use_daemon`` and the read-only keyword path, and
         passes ``rerank`` and ``explain`` explicitly from the request fields;
-        this helper never adds them.
+        this helper never adds them.  ``material`` is applied to the returned
+        hits by the caller, so it is not a ``get_hits`` keyword either.
         """
         return {
             "query": self.query,
@@ -219,21 +235,31 @@ class SimilarRequest:
     since: str | None = None
     module: str | None = None
     week: str | None = None
+    material: str | None = None
 
 
 @dataclass(frozen=True)
 class SearchResult:
-    """A completed local or daemon-backed search."""
+    """A completed local or daemon-backed search.
+
+    ``did_you_mean`` lists alternative spellings of the query, best first; it
+    is empty unless a local search found no keyword match for the typed words.
+    ``None`` omits it from the wire, as for ``POST /api/similar``, which has no
+    typed words.
+    """
 
     hits: tuple[HitDTO, ...]
     took_ms: float
     spread: tuple[dict[str, object], ...] | None = None
+    did_you_mean: tuple[str, ...] | None = ()
 
     def to_dict(self) -> dict[str, object]:
         payload: dict[str, object] = {
             "hits": [hit.to_dict() for hit in self.hits],
             "took_ms": self.took_ms,
         }
+        if self.did_you_mean is not None:
+            payload["did_you_mean"] = list(self.did_you_mean)
         if self.spread is not None:
             payload["spread"] = [dict(item) for item in self.spread]
         return payload
@@ -248,15 +274,19 @@ class RootsView:
     revision: str
     daemon_restart_required: bool = False  # deprecated: always false
     warning: str | None = None
+    resolved_roots: tuple[str, ...] | None = None
 
     def to_dict(self) -> dict[str, object]:
-        return {
+        result: dict[str, object] = {
             "roots": list(self.roots),
             "config_path": self.config_path,
             "revision": self.revision,
             "daemon_restart_required": self.daemon_restart_required,
             "warning": self.warning,
         }
+        if self.resolved_roots is not None:
+            result["resolved_roots"] = list(self.resolved_roots)
+        return result
 
 
 @dataclass(frozen=True)
@@ -271,6 +301,7 @@ class JobView:
     elapsed_ms: int
     report: dict[str, object] | None = None
     error: str | None = None
+    progress: dict[str, object] | None = None
 
     def __post_init__(self) -> None:
         if self.operation not in JOB_OPERATIONS:
@@ -279,7 +310,7 @@ class JobView:
             raise ValueError(f"unknown job state: {self.state!r}")
 
     def to_dict(self) -> dict[str, object]:
-        return {
+        result = {
             "job_id": self.job_id,
             "operation": self.operation,
             "state": self.state,
@@ -289,6 +320,9 @@ class JobView:
             "report": self.report,
             "error": self.error,
         }
+        if self.progress is not None:
+            result["progress"] = dict(self.progress)
+        return result
 
 
 @dataclass(frozen=True)
@@ -318,6 +352,41 @@ class CourseView:
     def to_dict(self) -> dict[str, object]:
         return {
             "modules": [module.to_dict() for module in self.modules],
+        }
+
+
+TOPICS_TOP_K_MIN = 1
+TOPICS_TOP_K_MAX = 20
+TOPICS_TOP_K_DEFAULT = 8
+
+
+@dataclass(frozen=True)
+class WeekTopicDTO:
+    """One ``(module, week)`` topic summary returned by ``GET /api/topics``."""
+
+    module: str
+    week: int | None = None
+    doc_count: int = 0
+    terms: tuple[str, ...] = ()
+
+    def to_dict(self) -> dict[str, object]:
+        return {
+            "module": self.module,
+            "week": int(self.week) if self.week is not None else None,
+            "doc_count": int(self.doc_count),
+            "terms": list(self.terms),
+        }
+
+
+@dataclass(frozen=True)
+class TopicsView:
+    """Weekly topic map returned by ``GET /api/topics``."""
+
+    topics: tuple[WeekTopicDTO, ...] = ()
+
+    def to_dict(self) -> dict[str, object]:
+        return {
+            "topics": [topic.to_dict() for topic in self.topics],
         }
 
 
@@ -381,6 +450,28 @@ class WebBackend(Protocol):
     parsing and no method takes an extra undocumented argument.
     """
 
+    def set_watch_paused(self, paused: bool) -> dict[str, object]: ...
+
+    def setup_suggestions(self) -> dict[str, object]: ...
+
+    def settings(self) -> dict[str, object]: ...
+
+    def set_settings(self, values: dict[str, object], revision: str) -> dict[str, object]: ...
+
+    def pins(self) -> dict[str, object]:
+        """GET /api/pins returns saved queries with their current spread."""
+        ...
+
+    def add_pin(self, query: str) -> dict[str, object]:
+        """POST /api/pins returns the pin and whether it was created."""
+        ...
+
+    def remove_pin(self, query: str) -> bool:
+        """DELETE /api/pins returns whether the query was present."""
+        ...
+
+    def scan_roots(self) -> dict[str, object]: ...
+
     def status(self) -> StatusView:
         """Return a read-only status snapshot; never load a model."""
         ...
@@ -399,6 +490,10 @@ class WebBackend(Protocol):
 
     def course(self) -> CourseView:
         """Return course module/week/file summary from the index."""
+        ...
+
+    def topics(self, module: str | None = None, top_k: int = TOPICS_TOP_K_DEFAULT) -> TopicsView:
+        """Return weekly TF-IDF key terms grouped by ``(module, week)``."""
         ...
 
     def preview(self, chunk_id: int) -> PreviewView:

@@ -1,0 +1,7 @@
+{
+  "identifier": "startup",
+  "description": "Packaged startup page can read safe startup status only.",
+  "local": true,
+  "windows": ["startup"],
+  "permissions": ["allow-startup-state"]
+}

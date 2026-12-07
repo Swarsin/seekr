@@ -26,7 +26,7 @@ from . import pathnorm
 from .chunking import ChunkingWarning, MissingGrammarWarning, chunk
 from .config import Config
 from .course import CourseLabel, compile_week_pattern, label_for, labels_signature
-from .extract import ExtractionError, ExtractionResult
+from .extract import ExtractionError, ExtractionResult, PdfOcr
 from .logging_config import log_event
 from .models import text_sha
 from .store import DocRow, StoredChunk
@@ -136,8 +136,10 @@ def _warn_if_legacy_office(
 
 # Thin proxies keep the extractor patchable both as ``seekr.indexer.extract``
 # (tests) and as ``seekr.extract.extract`` (the module's public location).
-def extract(path: Path, kind: str) -> ExtractionResult:
-    return _extract_module.extract(path, kind)
+def extract(path: Path, kind: str, *, ocr: PdfOcr | None = None) -> ExtractionResult:
+    if ocr is None:
+        return _extract_module.extract(path, kind)
+    return _extract_module.extract(path, kind, ocr=ocr)
 
 
 def kind_for(path: Path) -> str | None:
@@ -174,6 +176,10 @@ def _is_within(path: Path, root: Path) -> bool:
 # quick re-save picked up by the next sync or watcher event).  During a long
 # sync that keeps writing other documents, an earlier file's window can expire.
 _LAST_WRITE_META = "last_document_write_ns"
+# The ocr_mode PDFs in this index were last fully extracted with.  Absent
+# means some may have been indexed without OCR (before it was enabled, or
+# while no OCR backend was available).
+_PDF_OCR_META = "pdf_ocr_mode"
 _RACY_WINDOW_NS = 2_000_000_000
 
 
@@ -244,6 +250,99 @@ def is_ignored(path: Path, root: Path | None, globs: Sequence[str]) -> bool:
     return _is_ignored_compiled(path, root, exact_parts, glob_patterns)
 
 
+@dataclass(frozen=True)
+class _GitIgnoreRule:
+    pattern: str
+    negated: bool
+    directory_only: bool
+    anchored: bool
+
+
+def _load_gitignore_rules(root: Path) -> tuple[_GitIgnoreRule, ...]:
+    """Read simple ``.gitignore`` rules for a git-backed root.
+
+    Only a root that contains both ``.git`` and ``.gitignore`` is considered.
+    Unreadable files and malformed lines are ignored rather than failing a
+    sync.
+    """
+    marker = root / ".git"
+    ignore_file = root / ".gitignore"
+    try:
+        if not marker.exists() or not ignore_file.is_file():
+            return ()
+        text = ignore_file.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return ()
+
+    rules: list[_GitIgnoreRule] = []
+    for raw_line in text.splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#"):
+            continue
+        negated = line.startswith("!")
+        if negated:
+            line = line[1:].strip()
+        if not line:
+            continue
+        directory_only = line.endswith("/")
+        if directory_only:
+            line = line.rstrip("/")
+        anchored = line.startswith("/") or "/" in line
+        line = line.lstrip("/")
+        if not line:
+            continue
+        rules.append(
+            _GitIgnoreRule(
+                pattern=line,
+                negated=negated,
+                directory_only=directory_only,
+                anchored=anchored,
+            )
+        )
+    return tuple(rules)
+
+
+def _gitignore_rule_matches(
+    rule: _GitIgnoreRule, relative: PurePosixPath, is_dir: bool
+) -> bool:
+    if rule.directory_only and not is_dir:
+        return False
+    if rule.anchored:
+        return fnmatch.fnmatchcase(relative.as_posix(), rule.pattern)
+    return fnmatch.fnmatchcase(relative.name, rule.pattern)
+
+
+def _is_gitignored(
+    path: Path, root: Path, rules: tuple[_GitIgnoreRule, ...]
+) -> bool:
+    """Return whether *path* is excluded by the root's ``.gitignore`` rules.
+
+    A matching directory rule excludes every file below it.  Negation follows
+    the usual last-match-wins order for a path; a file cannot be re-included
+    when one of its parent directories is still ignored.
+    """
+    if not rules:
+        return False
+    try:
+        relative = Path(path).relative_to(root)
+    except ValueError:
+        return False
+    parts = relative.parts
+    if not parts:
+        return False
+
+    for index in range(1, len(parts) + 1):
+        candidate = PurePosixPath(*parts[:index])
+        is_dir = index < len(parts)
+        ignored = False
+        for rule in rules:
+            if _gitignore_rule_matches(rule, candidate, is_dir):
+                ignored = not rule.negated
+        if ignored:
+            return True
+    return False
+
+
 class Indexer:
     """Synchronise files into a Store without re-embedding unchanged text."""
 
@@ -266,6 +365,8 @@ class Indexer:
                 resolved_roots.append(resolved)
         self._resolved_roots: tuple[Path, ...] = tuple(resolved_roots)
         self._week_re = compile_week_pattern(self.cfg.week_pattern)
+        self._ocr = PdfOcr.from_config(cfg)
+        self._unchanged_pdfs = 0
 
     def _compile_ignore_patterns(self) -> None:
         patterns = self.cfg.ignore_globs
@@ -289,6 +390,65 @@ class Indexer:
         resolved, _ = self._resolve(Path(path))
         target = resolved if resolved is not None else Path(path)
         return label_for(target, self._resolved_roots, self._week_re)
+
+    def _note_unchanged(self, kind: str) -> None:
+        if kind == "pdf":
+            self._unchanged_pdfs += 1
+
+    def _is_full_sync(self, roots: list[Path], healthy_roots: list[Path]) -> bool:
+        """Whether this sync walked every configured root successfully.
+
+        A watcher or ``seekr index <path>`` sync of a single file or folder
+        is partial: it says nothing about PDFs elsewhere in the index.
+        """
+        healthy = set(healthy_roots)
+        if self._resolved_roots:
+            return all(root in healthy for root in self._resolved_roots)
+        return bool(roots) and len(healthy_roots) == len(roots)
+
+    def _finish_pdf_ocr_state(
+        self,
+        report: SyncReport,
+        where: str,
+        *,
+        full_sync: bool,
+        ocr_complete: bool,
+    ) -> None:
+        """Hint at ``seekr reindex`` when OCR is on but old PDFs were skipped.
+
+        Unchanged files are never re-extracted, so PDFs indexed while OCR was
+        off keep their old text after OCR is enabled.  The index remembers the
+        ocr_mode its PDFs were extracted with.  An enabled mode is recorded
+        only after a full sync (such as the first sync of a ``seekr reindex``)
+        that met no PDFs indexed before OCR and had a working OCR backend for
+        every page that needed one; anything less leaves the record alone so
+        the hint stays accurate once a backend is installed.
+        """
+        mode = self.cfg.ocr_mode
+        try:
+            stored = self.store.get_meta_value(_PDF_OCR_META) or "off"
+            stale = mode != "off" and stored == "off"
+            if stale and self._unchanged_pdfs:
+                count = self._unchanged_pdfs
+                message = (
+                    f'ocr_mode = "{mode}" applies only to new or changed PDFs; '
+                    f"{count} unchanged PDF(s) indexed without OCR were not re-read; "
+                    "run `seekr reindex` with an OCR backend installed to OCR their "
+                    "scanned pages"
+                )
+                report.warnings.append((where, message))
+            elif (
+                full_sync
+                and (stored == "off") != (mode == "off")
+                and (mode == "off" or ocr_complete)
+            ):
+                self.store.set_meta_value(_PDF_OCR_META, mode)
+        except Exception as exc:  # OCR bookkeeping must not hide the report.
+            report.warnings.append(
+                (str(self.cfg.db_path), f"could not record OCR state: {_error_text(exc)}")
+            )
+        finally:
+            self._unchanged_pdfs = 0
 
     def relabel_if_needed(self) -> bool:
         """Recompute stored labels when label-affecting configuration changed."""
@@ -344,6 +504,9 @@ class Indexer:
         seen: set[str] = set()
         healthy_roots: list[Path] = []
         self._racy_cutoff_ns = self._load_racy_cutoff()
+        if self._ocr is not None:
+            self._ocr.take_summary()  # Count only pages skipped during this sync.
+        self._unchanged_pdfs = 0
 
         try:
             try:
@@ -390,19 +553,24 @@ class Indexer:
                 self._prune_root(root, seen, report)
         finally:
             self._racy_cutoff_ns = None
+            first_root = healthy_roots[0] if healthy_roots else (roots[0] if roots else "")
             if report.missing_grammars:
                 report.missing_grammars = dict(sorted(report.missing_grammars.items()))
-                first_root = (
-                    healthy_roots[0]
-                    if healthy_roots
-                    else (roots[0] if roots else "")
-                )
                 report.warnings.append(
                     (
                         str(first_root),
                         grammar_summary_message(report.missing_grammars),
                     )
                 )
+            ocr_summary = self._ocr.take_summary() if self._ocr is not None else None
+            if ocr_summary is not None:
+                report.warnings.append((str(first_root), ocr_summary))
+            self._finish_pdf_ocr_state(
+                report,
+                str(first_root),
+                full_sync=self._is_full_sync(roots, healthy_roots),
+                ocr_complete=ocr_summary is None,
+            )
             self._last_report = report
             try:
                 self.store.set_last_error_count(len(report.errors))
@@ -477,10 +645,14 @@ class Indexer:
                 docs_cache = None
 
         files, walk_ok = self._walk_root(root, report)
+        gitignore_rules = _load_gitignore_rules(root)
         pending: list[_PreparedFile] = []
         pending_chunks = 0
 
         for file_path in files:
+            if _is_gitignored(file_path, root, gitignore_rules):
+                report.skipped += 1
+                continue
             if self._is_ignored(file_path, root):
                 report.skipped += 1
                 continue
@@ -530,6 +702,7 @@ class Indexer:
                         and self._signature_trusted(doc)
                     ):
                         report.unchanged += 1
+                        self._note_unchanged(kind)
                         continue
 
                 prepared, outcome = self._prepare_resolved_path(
@@ -821,6 +994,7 @@ class Indexer:
                 and self._signature_trusted(doc)
             ):
                 outcome.result = "unchanged"
+                self._note_unchanged(kind)
                 return None, outcome
 
             try:
@@ -868,10 +1042,14 @@ class Indexer:
                         week=label.week,
                     )
                 outcome.result = "unchanged"
+                self._note_unchanged(kind)
                 return None, outcome
 
             try:
-                extraction = extract(path, kind)
+                if self._ocr is not None and kind == "pdf":
+                    extraction = extract(path, kind, ocr=self._ocr)
+                else:
+                    extraction = extract(path, kind)
             except FileNotFoundError:
                 outcome.result = self._remove_vanished(
                     path, outcome, docs_cache=docs_cache

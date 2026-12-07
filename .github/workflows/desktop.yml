@@ -1,0 +1,143 @@
+name: Desktop installers (development)
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  desktop:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-2022
+            arch: x86_64
+            target: x86_64-pc-windows-msvc
+          - os: macos-15
+            arch: arm64
+            target: aarch64-apple-darwin
+          - os: macos-15-intel
+            arch: x86_64
+            target: x86_64-apple-darwin
+            # onnxruntime and PyMuPDF stopped publishing Intel macOS wheels
+            # after these releases; without the pins pip spends about an hour
+            # trying to build newer PyMuPDF releases from source first.
+            pip-constraints: onnxruntime==1.23.2 pymupdf==1.28.2
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      # The runner context is not available in job-level env, so derive
+      # these from RUNNER_TEMP for every later step.
+      - name: Isolate seekr's model cache, config and state
+        run: |
+          {
+            echo "HF_HOME=$RUNNER_TEMP/seekr-hf"
+            echo "SEEKR_CONFIG=$RUNNER_TEMP/seekr-config.toml"
+            echo "SEEKR_STATE_DIR=$RUNNER_TEMP/seekr-state"
+          } >> "$GITHUB_ENV"
+      - uses: actions/checkout@v7
+      - if: runner.os != 'macOS'
+        uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - if: runner.os == 'macOS'
+        uses: astral-sh/setup-uv@v10.4.2
+      - if: runner.os == 'macOS'
+        env:
+          UV_PYTHON_PREFERENCE: only-managed
+        run: |
+          uv python install 3.12
+          uv venv --seed --python 3.12 "$RUNNER_TEMP/py"
+          echo "$RUNNER_TEMP/py/bin" >> "$GITHUB_PATH"
+      - name: Check architecture and extension-capable SQLite
+        env:
+          EXPECTED_ARCH: ${{ matrix.arch }}
+        run: |
+          python - <<'PY'
+          import os, platform, sqlite3
+          actual = {"amd64": "x86_64", "aarch64": "arm64"}.get(platform.machine().lower(), platform.machine().lower())
+          assert actual == os.environ["EXPECTED_ARCH"], actual
+          sqlite3.connect(":memory:").enable_load_extension(False)
+          PY
+      - name: Install seekr with the desktop build tools
+        env:
+          PIP_CONSTRAINTS: ${{ matrix.pip-constraints }}
+        run: |
+          constraints=()
+          if [ -n "$PIP_CONSTRAINTS" ]; then
+            printf '%s\n' $PIP_CONSTRAINTS > "$RUNNER_TEMP/constraints.txt"
+            cat "$RUNNER_TEMP/constraints.txt"
+            constraints=(-c "$RUNNER_TEMP/constraints.txt")
+          fi
+          python -m pip install "${constraints[@]}" ".[dev,desktop-build]"
+      - name: Explicit build-time provisioning and offline freeze
+        run: |
+          seekr models pull --yes
+          model="$(python - <<'PY'
+          from seekr.onnx_backend import resolve_model_files, ONNX_EMBED_FILES, ONNX_EMBED_OPTIONAL_FILES
+          print(resolve_model_files("BAAI/bge-small-en-v1.5", (*ONNX_EMBED_FILES, *ONNX_EMBED_OPTIONAL_FILES))["config.json"].parent)
+          PY
+          )"
+          python packaging/build_sidecar.py --model-dir "$model" --out dist/seekr-sidecar
+          python packaging/smoke_sidecar.py dist/seekr-sidecar
+          python packaging/check_size.py dist/seekr-sidecar --max-mb 400
+          python packaging/make_icons.py
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+          components: rustfmt, clippy
+      - run: cargo test --manifest-path desktop/core/Cargo.toml
+      - run: cargo fmt --manifest-path desktop/core/Cargo.toml --check
+      - run: cargo clippy --manifest-path desktop/core/Cargo.toml -- -D warnings
+      - run: cargo test --manifest-path desktop/src-tauri/Cargo.toml
+      - run: cargo fmt --manifest-path desktop/src-tauri/Cargo.toml --check
+      - run: cargo clippy --manifest-path desktop/src-tauri/Cargo.toml -- -D warnings
+      - name: Install Tauri CLI
+        run: cargo install tauri-cli --version "^2" --locked
+      - name: Build the installers
+        working-directory: desktop
+        env:
+          TARGET: ${{ matrix.target }}
+        # GitHub's macOS runners intermittently fail the DMG step with
+        # "hdiutil: create failed - Resource busy"; retry only that.
+        run: |
+          attempts=1
+          if [ "$RUNNER_OS" = macOS ]; then attempts=3; fi
+          log="$RUNNER_TEMP/tauri-build.log"
+          for attempt in $(seq 1 "$attempts"); do
+            if cargo tauri build --target "$TARGET" 2>&1 | tee "$log"; then
+              exit 0
+            fi
+            if [ "$attempt" -eq "$attempts" ] || ! grep -q 'bundle_dmg.sh' "$log"; then
+              exit 1
+            fi
+            echo "::warning::DMG bundling failed (attempt $attempt of $attempts); retrying in 15 s"
+            rm -rf "src-tauri/target/$TARGET/release/bundle/macos" \
+                   "src-tauri/target/$TARGET/release/bundle/dmg"
+            sleep 15
+          done
+      - name: Gate each installer, not the combined bundle directory
+        run: |
+          python - <<'PY'
+          import importlib.util
+          from pathlib import Path
+          spec = importlib.util.spec_from_file_location("size_gate", "packaging/check_size.py")
+          gate = importlib.util.module_from_spec(spec)
+          spec.loader.exec_module(gate)
+          artifacts = [p for p in Path("desktop/src-tauri/target").rglob("*") if p.is_file() and p.suffix in {".dmg", ".msi", ".exe"} and "bundle" in p.parts]
+          assert artifacts, "no installers were produced"
+          for artifact in artifacts:
+              print(artifact.name, gate.check_size(artifact, 500) / 1_000_000, "MB (target <=300 MB)")
+          PY
+      - uses: actions/upload-artifact@v7
+        with:
+          name: seekr-desktop-${{ matrix.target }}
+          path: |
+            desktop/src-tauri/target/**/bundle/**/*.dmg
+            desktop/src-tauri/target/**/bundle/**/*.msi
+            desktop/src-tauri/target/**/bundle/**/*.exe
+          if-no-files-found: error

@@ -1,0 +1,76 @@
+name: Frozen sidecar acceptance
+
+# Manual only during development. This does not publish a release or claim the
+# desktop installer gates have passed.
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  frozen:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-2022
+            arch: x86_64
+          - os: macos-15
+            arch: arm64
+          - os: macos-15-intel
+            arch: x86_64
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      # The runner context is not available in job-level env, so derive
+      # these from RUNNER_TEMP for every later step.
+      - name: Isolate seekr's model cache, config and state
+        run: |
+          {
+            echo "HF_HOME=$RUNNER_TEMP/seekr-hf"
+            echo "SEEKR_CONFIG=$RUNNER_TEMP/seekr-config.toml"
+            echo "SEEKR_STATE_DIR=$RUNNER_TEMP/seekr-state"
+          } >> "$GITHUB_ENV"
+      - uses: actions/checkout@v7
+      - if: runner.os != 'macOS'
+        uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - if: runner.os == 'macOS'
+        uses: astral-sh/setup-uv@v10.4.2
+      - if: runner.os == 'macOS'
+        env:
+          UV_PYTHON_PREFERENCE: only-managed
+        run: |
+          uv python install 3.12
+          uv venv --seed --python 3.12 "$RUNNER_TEMP/py"
+          echo "$RUNNER_TEMP/py/bin" >> "$GITHUB_PATH"
+      - name: Verify native architecture and SQLite
+        env:
+          EXPECTED_ARCH: ${{ matrix.arch }}
+        run: |
+          python - <<'PY'
+          import os, platform, sqlite3
+          architecture = platform.machine().lower()
+          if architecture == "amd64":
+              architecture = "x86_64"
+          if architecture == "aarch64":
+              architecture = "arm64"
+          assert architecture == os.environ["EXPECTED_ARCH"], architecture
+          sqlite3.connect(":memory:").enable_load_extension(False)
+          PY
+      - run: python -m pip install ".[dev,desktop-build]"
+      - name: Explicit build-time model provisioning
+        run: seekr models pull --yes
+      - name: Verify freeze, embedding equivalence, real search and EOF cleanup
+        run: |
+          export SEEKR_TEST_MODEL_DIR="$(python - <<'PY'
+          from seekr.onnx_backend import resolve_model_files, ONNX_EMBED_FILES, ONNX_EMBED_OPTIONAL_FILES
+          files = resolve_model_files("BAAI/bge-small-en-v1.5", (*ONNX_EMBED_FILES, *ONNX_EMBED_OPTIONAL_FILES))
+          print(files["config.json"].parent)
+          PY
+          )"
+          pytest tests/test_packaging_sidecar_slow.py -m slow -q

@@ -1,0 +1,25 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "productName": "seekr",
+  "version": "0.3.1",
+  "identifier": "io.github.swarsin.seekr",
+  "build": { "frontendDist": "../ui" },
+  "app": {
+    "withGlobalTauri": true,
+    "windows": [
+      { "label": "startup", "title": "seekr", "width": 680, "height": 440, "url": "index.html" }
+    ],
+    "security": {
+      "capabilities": ["startup"],
+      "csp": "default-src 'self'; script-src 'self'; style-src 'self'; connect-src ipc: http://ipc.localhost; img-src 'self' data:; object-src 'none'; base-uri 'none'; frame-ancestors 'none'"
+    }
+  },
+  "bundle": {
+    "active": true,
+    "targets": "all",
+    "resources": { "../../dist/seekr-sidecar/": "sidecar/" },
+    "icon": ["icons/icon.png", "icons/icon.ico", "icons/icon.icns"],
+    "createUpdaterArtifacts": false,
+    "windows": { "webviewInstallMode": { "type": "embedBootstrapper" } }
+  }
+}

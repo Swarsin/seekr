@@ -23,16 +23,23 @@ import sys
 import threading
 import time
 from collections.abc import Callable
+from dataclasses import replace
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
-from urllib.parse import urlsplit
+from urllib.parse import unquote_to_bytes, urlsplit
 
 from . import pathnorm
+from .course import MATERIAL_TYPES
+from .filters import normalize_material_type
 from .web_contract import (
     ASSET_ALLOWLIST,
     ASSET_MIME_TYPES,
     LIMITS,
+    PIN_QUERY_CHARS,
+    TOPICS_TOP_K_DEFAULT,
+    TOPICS_TOP_K_MAX,
+    TOPICS_TOP_K_MIN,
     ApiError,
     SearchRequest,
     SimilarRequest,
@@ -76,6 +83,10 @@ _CONTENT_LENGTH_RE = re.compile(r"[0-9]+")
 _JOB_ID_RE = re.compile(r"[A-Za-z0-9_.~-]{1,200}")
 _PREVIEW_QUERY_RE = re.compile(r"chunk=([1-9][0-9]{0,18})")
 _PREVIEW_ROUTES = frozenset({"preview", "preview_page"})
+_TOPICS_INT_RE = re.compile(r"([+-]?)([0-9]+)")
+_TOPICS_BAD_PERCENT_RE = re.compile(r"%(?![0-9A-Fa-f]{2})")
+_TOPICS_MAX_INT_DIGITS = 18
+_TOPICS_QUERY_KEYS = frozenset({"module", "top_k"})
 
 #: Bounded post-response drain so an early error does not reset the client
 #: before it can read the JSON envelope.  The one-second grace is shorter than
@@ -89,8 +100,10 @@ _JSON_SURROGATE_MAX = 0xDFFF
 _ASSET_FILENAMES = {
     "/": "index.html",
     "/index.html": "index.html",
+    "/quick": "index.html",
     "/styles.css": "styles.css",
     "/app.js": "app.js",
+    "/flows.js": "flows.js",
 }
 
 #: Exact request-target -> (packaged filename, frozen MIME type).
@@ -101,11 +114,13 @@ _ASSET_ROUTES: dict[str, tuple[str, str]] = {
 
 #: Exact request-target -> (route name, allowed methods).
 _API_ROUTES: dict[str, tuple[str, frozenset[str]]] = {
+    "/api/pins": ("pins", frozenset({_GET_METHOD, _POST_METHOD, "DELETE"})),
     "/api/session": ("session", frozenset({_GET_METHOD})),
     "/api/status": ("status", frozenset({_GET_METHOD})),
     "/api/roots": ("roots", frozenset({_GET_METHOD, _POST_METHOD})),
     "/api/roots/remove": ("roots_remove", frozenset({_POST_METHOD})),
     "/api/course": ("course", frozenset({_GET_METHOD})),
+    "/api/topics": ("topics", frozenset({_GET_METHOD})),
     "/api/preview": ("preview", frozenset({_GET_METHOD})),
     "/api/preview/page": ("preview_page", frozenset({_GET_METHOD})),
     "/api/open": ("open", frozenset({_POST_METHOD})),
@@ -117,6 +132,11 @@ _API_ROUTES: dict[str, tuple[str, frozenset[str]]] = {
     "/api/index": ("index", frozenset({_POST_METHOD})),
     "/api/reindex": ("reindex", frozenset({_POST_METHOD})),
     "/api/setup/download": ("setup_download", frozenset({_POST_METHOD})),
+    "/api/setup/suggestions": ("setup_suggestions", frozenset({_GET_METHOD})),
+    "/api/watch/pause": ("watch_pause", frozenset({_POST_METHOD})),
+    "/api/watch/resume": ("watch_resume", frozenset({_POST_METHOD})),
+    "/api/config": ("config", frozenset({_GET_METHOD, _POST_METHOD})),
+    "/api/setup/scan": ("setup_scan", frozenset({_POST_METHOD})),
 }
 
 
@@ -289,6 +309,7 @@ def _validate_search(body: dict[str, Any]) -> SearchRequest:
             "spread",
             "rerank",
             "explain",
+            "material",
         },
     )
     query = _require_string(body, "query")
@@ -318,6 +339,7 @@ def _validate_search(body: dict[str, Any]) -> SearchRequest:
     explain = _optional_bool(body, "explain", default=False)
     if rerank and mode == "keyword":
         raise _invalid("rerank is not available for keyword mode", field="rerank")
+    material = _optional_material(body)
     return SearchRequest(
         query=query,
         mode=mode,  # type: ignore[arg-type]
@@ -331,13 +353,29 @@ def _validate_search(body: dict[str, Any]) -> SearchRequest:
         spread=spread,
         rerank=rerank,
         explain=explain,
+        material=material,
     )
+
+
+def _optional_material(body: dict[str, Any]) -> str | None:
+    """Return the canonical ``material`` label, or ``None`` when absent/null."""
+    raw = _optional_string(body, "material")
+    if raw is None:
+        return None
+    try:
+        return normalize_material_type(raw)
+    except ValueError:
+        # The offending value is not echoed back to the page.
+        raise _invalid(
+            f"material must be one of {', '.join(MATERIAL_TYPES)} or null",
+            field="material",
+        ) from None
 
 
 def _validate_similar(body: dict[str, Any]) -> SimilarRequest:
     _reject_unknown_fields(
         body,
-        {"path", "k", "per_file", "path_prefix", "kind", "since", "module", "week"},
+        {"path", "k", "per_file", "path_prefix", "kind", "since", "module", "week", "material"},
     )
     path = _require_string(body, "path")
     if not pathnorm.is_absolute(path):
@@ -355,6 +393,7 @@ def _validate_similar(body: dict[str, Any]) -> SimilarRequest:
         since=_optional_string(body, "since"),
         module=_optional_string(body, "module"),
         week=_optional_string(body, "week"),
+        material=_optional_material(body),
     )
 
 
@@ -411,6 +450,66 @@ def _validate_reindex(body: dict[str, Any]) -> tuple[bool, bool]:
 def _validate_empty_body(body: dict[str, Any]) -> None:
     if body:
         raise _invalid("request body must be an empty object")
+
+
+def _decode_query_component(raw: str) -> str:
+    """Strictly decode one application/x-www-form-urlencoded query component."""
+    if not raw.isascii():
+        raise _invalid("query string must be valid ASCII percent-encoded UTF-8")
+    if _TOPICS_BAD_PERCENT_RE.search(raw) is not None:
+        raise _invalid("malformed percent-encoding in query string")
+    raw_bytes = unquote_to_bytes(raw.replace("+", " "))
+    try:
+        decoded = raw_bytes.decode("utf-8", errors="strict")
+    except UnicodeDecodeError:
+        raise _invalid("query string must be valid UTF-8") from None
+    if _has_surrogate(decoded) or "\x00" in decoded:
+        raise _invalid("query string contains invalid characters")
+    return decoded
+
+
+def _parse_clamped_top_k(value: str) -> int:
+    """Parse a signed ASCII integer and clamp to ``1..20`` without unbounded ``int()``."""
+    match = _TOPICS_INT_RE.fullmatch(value)
+    if match is None:
+        raise _invalid("top_k must be an integer", field="top_k")
+    sign, digits = match.group(1), match.group(2)
+    significant = digits.lstrip("0")
+    if not significant or sign == "-":
+        return TOPICS_TOP_K_MIN
+    if len(significant) > _TOPICS_MAX_INT_DIGITS:
+        return TOPICS_TOP_K_MAX
+    return max(TOPICS_TOP_K_MIN, min(TOPICS_TOP_K_MAX, int(significant, 10)))
+
+
+def _parse_topics_query(raw_query: str) -> tuple[str | None, int]:
+    """Parse optional ``module`` and ``top_k`` query parameters for ``/api/topics``."""
+    if not raw_query:
+        raise _invalid("query string must not be empty")
+    seen: set[str] = set()
+    module: str | None = None
+    top_k = TOPICS_TOP_K_DEFAULT
+    for segment in raw_query.split("&"):
+        if not segment or "=" not in segment:
+            raise _invalid("malformed query string")
+        raw_key, _, raw_value = segment.partition("=")
+        key = _decode_query_component(raw_key)
+        if key not in _TOPICS_QUERY_KEYS:
+            raise _invalid("query string contains an unknown parameter")
+        if key in seen:
+            raise _invalid(f"duplicate {key} query parameter", field=key)
+        seen.add(key)
+        value = _decode_query_component(raw_value)
+        if key == "module":
+            if len(value) > LIMITS["query_chars"]:
+                raise _invalid(
+                    f"module must be at most {LIMITS['query_chars']} characters",
+                    field="module",
+                )
+            module = value if value else None
+        else:
+            top_k = _parse_clamped_top_k(value)
+    return module, top_k
 
 
 def _json_content_type(value: str) -> bool:
@@ -1043,6 +1142,8 @@ class WebRequestHandler(BaseHTTPRequestHandler):
             self._check_token()
 
         preview_chunk_id: int | None = None
+        topics_module: str | None = None
+        topics_top_k: int = TOPICS_TOP_K_DEFAULT
         if name in _PREVIEW_ROUTES:
             if not has_query:
                 raise _invalid("chunk query parameter is required", field="chunk")
@@ -1053,6 +1154,9 @@ class WebRequestHandler(BaseHTTPRequestHandler):
                     field="chunk",
                 )
             preview_chunk_id = int(match.group(1), 10)
+        elif name == "topics":
+            if has_query:
+                topics_module, topics_top_k = _parse_topics_query(raw_query)
         elif has_query:
             raise _invalid("query strings are not supported for this route")
 
@@ -1077,6 +1181,49 @@ class WebRequestHandler(BaseHTTPRequestHandler):
         if name == "status":
             self._send_json(200, backend.status().to_dict())
             return route_label, 200
+        if name == "setup_suggestions":
+            self._send_json(200, backend.setup_suggestions())
+            return route_label, 200
+        if name == "config":
+            if self.command == _GET_METHOD:
+                result = backend.settings()
+            else:
+                assert body is not None
+                _reject_unknown_fields(
+                    body, {"revision", "week_pattern", "course_structure", "poll_interval_seconds"}
+                )
+                revision = _require_string(body, "revision")
+                result = backend.set_settings(
+                    {key: value for key, value in body.items() if key != "revision"}, revision
+                )
+            self._send_json(200, result)
+            return route_label, 200
+        if name == "setup_scan":
+            assert body is not None
+            _validate_empty_body(body)
+            self._send_json(200, backend.scan_roots())
+            return route_label, 200
+        if name in ("watch_pause", "watch_resume"):
+            assert body is not None
+            _validate_empty_body(body)
+            self._send_json(200, backend.set_watch_paused(name == "watch_pause"))
+            return route_label, 200
+        if name == "pins":
+            if self.command == _GET_METHOD:
+                self._send_json(200, backend.pins())
+                return route_label, 200
+            assert body is not None
+            _reject_unknown_fields(body, {"query"})
+            query = _require_string(body, "query").strip()
+            if not 1 <= len(query) <= PIN_QUERY_CHARS:
+                raise _invalid(f"query must contain 1 to {PIN_QUERY_CHARS} characters", field="query")
+            if self.command == "DELETE":
+                self._send_json(200, {"removed": backend.remove_pin(query)})
+                return route_label, 200
+            result = backend.add_pin(query)
+            status = 201 if result["created"] else 200
+            self._send_json(status, result)
+            return route_label, status
         if name == "roots":
             if self.command == _GET_METHOD:
                 self._send_json(200, backend.roots().to_dict())
@@ -1092,6 +1239,12 @@ class WebRequestHandler(BaseHTTPRequestHandler):
             return route_label, 200
         if name == "course":
             self._send_json(200, backend.course().to_dict())
+            return route_label, 200
+        if name == "topics":
+            self._send_json(
+                200,
+                backend.topics(module=topics_module, top_k=topics_top_k).to_dict(),
+            )
             return route_label, 200
         if name == "preview":
             assert preview_chunk_id is not None
@@ -1116,7 +1269,12 @@ class WebRequestHandler(BaseHTTPRequestHandler):
         if name == "similar":
             assert body is not None
             similar_request = _validate_similar(body)
-            self._send_json(200, backend.similar(similar_request).to_dict())
+            # The similar response is exactly {hits, took_ms}: there are no
+            # typed words to suggest spellings for and no spread groups.
+            similar_result = replace(
+                backend.similar(similar_request), spread=None, did_you_mean=None
+            )
+            self._send_json(200, similar_result.to_dict())
             return route_label, 200
         if name == "shutdown":
             assert body is not None
@@ -1168,8 +1326,10 @@ def _route_label(name: str) -> str:
         "session": "/api/session",
         "status": "/api/status",
         "roots": "/api/roots",
+        "pins": "/api/pins",
         "roots_remove": "/api/roots/remove",
         "course": "/api/course",
+        "topics": "/api/topics",
         "preview": "/api/preview",
         "preview_page": "/api/preview/page",
         "open": "/api/open",
@@ -1181,6 +1341,11 @@ def _route_label(name: str) -> str:
         "index": "/api/index",
         "reindex": "/api/reindex",
         "setup_download": "/api/setup/download",
+        "setup_suggestions": "/api/setup/suggestions",
+        "watch_pause": "/api/watch/pause",
+        "watch_resume": "/api/watch/resume",
+        "config": "/api/config",
+        "setup_scan": "/api/setup/scan",
         "job": "/api/jobs/{job_id}",
     }.get(name, "unknown")
 

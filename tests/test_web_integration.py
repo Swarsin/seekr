@@ -35,6 +35,7 @@ from typing import Any
 from _platform import LEGACY_DAEMON
 from seekr.cli_search import get_hits
 from seekr.config import load_config
+from seekr.course import infer_material_type
 from seekr.embed import FakeEmbedder
 from seekr.indexer import Indexer, SyncReport
 from seekr.lifecycle import LifecycleLock
@@ -306,7 +307,7 @@ def _wait_job(
         )
         assert response.status == 200, response.text
         body = response.json()
-        assert set(body) == {
+        assert set(body) - {"progress"} == {
             "job_id",
             "operation",
             "state",
@@ -380,7 +381,7 @@ class _StaticIndexer:
     def __init__(self, reports: list[SyncReport]) -> None:
         self.reports = list(reports)
 
-    def sync(self, roots: Any) -> SyncReport:
+    def sync(self, roots: Any, *, on_file=None) -> SyncReport:
         del roots
         if not self.reports:
             raise RuntimeError("no more static reports")
@@ -448,7 +449,7 @@ def test_novice_flow_over_http_with_real_service(tmp_path: Path) -> None:
             "socket": str(tmp_path / "seekr.sock") if LEGACY_DAEMON else None,
         }
         assert snapshot["config"]["state"] == "ok"
-        assert snapshot["activity"] == {"lane": "idle", "job_id": None}
+        assert snapshot["activity"] == {"lane": "idle", "job_id": None, "watch_paused": False}
         assert builds == [], "status must never load a model"
 
         # -- roots: absent key and the raw-bytes revision
@@ -516,7 +517,7 @@ def test_novice_flow_over_http_with_real_service(tmp_path: Path) -> None:
         assert snapshot["model"]["state"] == "ready"
         assert snapshot["model"]["dim"] == 64
         assert snapshot["model"]["message"] is None
-        assert snapshot["activity"] == {"lane": "idle", "job_id": None}
+        assert snapshot["activity"] == {"lane": "idle", "job_id": None, "watch_paused": False}
 
         # -- search: keyword, hybrid and vector
         modes = ("keyword", "hybrid", "vector")
@@ -527,7 +528,7 @@ def test_novice_flow_over_http_with_real_service(tmp_path: Path) -> None:
             )
             assert response.status == 200, response.text
             payload = response.json()
-            assert set(payload) == {"hits", "took_ms"}
+            assert set(payload) == {"hits", "took_ms", "did_you_mean"}
             assert isinstance(payload["took_ms"], (int, float))
             assert payload["took_ms"] >= 0
             hits = payload["hits"]
@@ -547,6 +548,7 @@ def test_novice_flow_over_http_with_real_service(tmp_path: Path) -> None:
                     "highlights",
                     "location",
                     "posix_location",
+                    "material_type",
                 }
                 assert Path(hit["path"]).resolve() in (
                     docs / "notes.md",
@@ -583,6 +585,7 @@ def test_novice_flow_over_http_with_real_service(tmp_path: Path) -> None:
                 highlights=hit.highlights,
                 location=format_location(hit.path, hit.locator, windows_path=None),
                 posix_location=format_location(hit.path, hit.locator, windows_path=None),
+                material_type=infer_material_type(Path(hit.path)),
             ).to_dict()
             for hit in expected
         ]
@@ -944,7 +947,7 @@ def test_model_loading_lane_and_busy_second_engine_operation_over_http(
         assert snapshot["model"]["state"] == "loading"
         assert snapshot["model"]["message"] is None
         assert snapshot["index"]["state"] == "ready"  # a read-only inspection
-        assert snapshot["activity"] == {"lane": "search", "job_id": None}
+        assert snapshot["activity"] == {"lane": "search", "job_id": None, "watch_paused": False}
 
         # -- concurrent searches wait for the one model load, never 409
         waiting: list[threading.Thread] = []
@@ -999,7 +1002,7 @@ def test_model_loading_lane_and_busy_second_engine_operation_over_http(
         snapshot = response.json()
         assert snapshot["model"]["state"] == "ready"
         assert snapshot["model"]["dim"] == 64
-        assert snapshot["activity"] == {"lane": "idle", "job_id": None}
+        assert snapshot["activity"] == {"lane": "idle", "job_id": None, "watch_paused": False}
 
         # -- a second hybrid search works with the warm, cached backend
         response = _search(server, token, query="xylophone", mode="hybrid")
@@ -1270,7 +1273,7 @@ def test_keyword_and_lane_conflicts_during_real_paused_index_over_http(
                 break
             time.sleep(0.01)
         assert activity, "the paused index job never became visible in status"
-        assert activity == {"lane": "index", "job_id": job_id}
+        assert activity == {"lane": "index", "job_id": job_id, "watch_paused": False}
 
         snapshot = _request(server, "GET", "/api/status", headers=_token(token)).json()
         assert snapshot["index"]["state"] == "ready"  # a committed batch is visible
@@ -1328,6 +1331,7 @@ def test_keyword_and_lane_conflicts_during_real_paused_index_over_http(
                 highlights=hit.highlights,
                 location=format_location(hit.path, hit.locator, windows_path=None),
                 posix_location=format_location(hit.path, hit.locator, windows_path=None),
+                material_type=infer_material_type(Path(hit.path)),
             ).to_dict()
             for hit in expected
         ]
@@ -1353,7 +1357,7 @@ def test_keyword_and_lane_conflicts_during_real_paused_index_over_http(
         snapshot = response.json()
         assert snapshot["index"]["state"] == "ready"
         assert snapshot["index"]["documents"] == PAUSED_INDEX_FILES
-        assert snapshot["activity"] == {"lane": "idle", "job_id": None}
+        assert snapshot["activity"] == {"lane": "idle", "job_id": None, "watch_paused": False}
 
 
 # --------------------------------------------------------------------------

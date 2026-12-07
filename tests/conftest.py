@@ -30,6 +30,8 @@ def _isolated_service_state(
     the real defaults.  Off Linux, config and data directories follow
     ``XDG_CONFIG_HOME`` and ``XDG_DATA_HOME`` the same way.
     """
+    # An explicit smoke-test profile must not leak into child-process tests.
+    monkeypatch.delenv("SEEKR_STATE_DIR", raising=False)
     if request.module.__name__.rsplit(".", 1)[-1] == "test_paths":
         return
     state = Path(tmp_path_factory.mktemp("state"))

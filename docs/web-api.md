@@ -3,6 +3,88 @@
 This document is the contract for the local Seekr web interface. Any change to
 the contract must update this file and `src/seekr/web_contract.py` together.
 
+## Desktop support (development, package version remains 0.3.1)
+
+These additions preserve the existing Host/Origin/fetch-metadata, token, CSP,
+no-CORS and error-envelope rules. All API routes below require the token;
+`/quick` requires browser-origin proof, just like `/`.
+
+| Route | Method | Request | Response |
+| --- | --- | --- | --- |
+| `/quick` | GET | — | Same HTML bytes, MIME and security headers as `/` |
+| `/api/watch/pause` | POST | `{}` | `{"paused": true}` |
+| `/api/watch/resume` | POST | `{}` | `{"paused": false}` |
+| `/api/setup/suggestions` | GET | — | `{"documents": "<existing OS Documents directory>" \| null}` |
+| `/api/setup/scan` | POST | `{}` | `{"files": N, "files_by_kind": {"markdown": N}, "modules": {"module": [1, 2]}}` |
+| `/api/config` | GET | — | `{"revision", "week_pattern", "course_structure", "poll_interval_seconds"}` |
+| `/api/config` | POST | `{"revision": "...", <subset of the three settings>}` | Updated settings and revision |
+
+Watch controls require the unified service (plain WebService without a watcher
+returns `400 invalid_request`). `activity.watch_paused` records the user's
+pause intent, not a temporary internal reindex pause. Nested internal pauses,
+reindex failure and an explicit resume during a reindex cannot undo that intent.
+Pause buffers future watcher events; an action already admitted may finish.
+It does not cancel an explicit index job.
+
+Setup scan reuses the CLI's model-free filesystem scan. It writes no index,
+loads no model, and holds the index lane (`409 busy` on contention). Counts
+describe the scan snapshot, not an immutable indexing denominator. Unreadable
+files/directories are omitted just as in CLI setup; indexing reports errors
+separately. It returns detected labels before any embedding is performed.
+
+Settings writes accept only `week_pattern` (valid capture-group regex),
+`course_structure` (strict bool), and `poll_interval_seconds` (strict integer
+>= 1). Unknown/invalid values are `400 invalid_request` (invalid values include
+the field name). Revision mismatch or an external edit before replace is
+`409 stale_config`; ambiguous/unsupported TOML and symlinks are
+`409 config_invalid`; persistence failures are `500 config_write_failed`.
+Unedited bytes and comments are preserved. Settings writes hold the engine
+lane and apply watcher configuration before releasing it. GET is read-only.
+Reindex remains operation `"index"`; there is no new `"reindex"` operation.
+
+Index jobs optionally include `progress`:
+`{"phase": "loading|preparing|finished", "files_processed": N,
+"current_file": "<basename>" | null, "total": null}`.
+This counts actual Indexer `on_file` callbacks (files prepared/checked, not
+committed). Batched embedding and commit may still be running after a callback.
+No estimated percentage is presented as fact. Only terminal job state/report
+confirms indexing completion. Other jobs may omit `progress`.
+
+The backend protocol additionally provides `set_watch_paused(bool) -> dict`,
+`setup_suggestions() -> dict`, `scan_roots() -> dict`, `settings() -> dict`,
+and `set_settings(values: dict, revision: str) -> dict`. `/quick` is added to
+the exact asset allowlist. `/flows.js` is also allowlisted with JavaScript MIME;
+it contains dependency-injected setup/settings state transitions, no tokens.
+These are additive revisions to the lists below.
+
+### Native webview bootstrap and IPC
+
+The desktop shell does not relax any HTTP authentication or browser-origin
+checks. The page uses the custom Tauri `get_service_session` command in the app
+instead of HTTP `/api/session`; normal browsers keep the existing bootstrap.
+That command returns only the current handshake token into the existing
+in-memory `session` closure. It is declared in the Tauri app command manifest,
+granted only to the current main/quick window labels at the exact service
+origin, and also checks the caller's current URL and generation in Rust.
+The token is never put in URLs, HTML, logs, flow-controller state, storage or
+Copy diagnostics.
+
+Other application commands are similarly origin checked. Main-window-only
+commands cover native folder selection, desktop settings and opt-in signed
+updates. Quick-window-only commands cover hiding quick search and showing a
+server-indexed chunk in the main window. No frontend filesystem, shell,
+arbitrary HTTP, shortcut-registration or updater-plugin permission is granted.
+The packaged startup window can retrieve only safe status/diagnostics.
+
+On service restart the shell destroys both previous webviews and creates
+generation-specific window labels and exact-origin capabilities. Old grants
+cannot apply to new labels, and command guards reject stale generations.
+The service CSP is unchanged; Tauri's built-in postMessage fallback handles
+IPC when its custom-protocol fetch is blocked by CSP. Static navigation still
+requires browser-origin proof. WKWebView/WebView2 headers and fallback behavior
+must be verified natively; absence of that evidence is not grounds to loosen
+the service's checks.
+
 The service is a single-user, loopback-only tool served at
 `http://127.0.0.1:<actual-bound-port>`. It is not a public server, a multi-user
 authentication boundary, or a defence against malware already running as the
@@ -52,7 +134,7 @@ diagnosable security rule, not a missing-token accident.
   `405 method_not_allowed` immediately after Host validation, before token or
   fetch-metadata checks, with no `Access-Control-Allow-*` headers. A cross-site
   preflight therefore fails without a usable CORS response.
-- POST bodies require `Content-Type: application/json` (an optional
+- POST and DELETE bodies require `Content-Type: application/json` (an optional
   `charset=utf-8` is allowed; other media types/characters are `415
   unsupported_media_type`). `Content-Length` is required and must be an
   unambiguous integer. `Transfer-Encoding`/chunked requests are `415
@@ -66,13 +148,20 @@ diagnosable security rule, not a missing-token accident.
 - Host/origin/token checks run before reading a request body. For non-`OPTIONS`
   requests, method is checked after the route is resolved; `OPTIONS` is
   rejected before routing. API/session responses are `Cache-Control: no-store`.
-- Query strings are accepted **only** on `GET /api/preview` and
-  `GET /api/preview/page`, and **only** as an exact single parameter
-  `chunk=<id>` matching `^[1-9]\d{0,18}$` (no empty keys, duplicate keys, or
-  extra parameters). Missing or malformed preview query strings return
-  `400 invalid_request` (after Host/Origin/Fetch-Metadata/token checks). All
-  other known routes require exact request targets and reject any query string
-  with `400 invalid_request`.
+- Query strings are accepted **only** on `GET /api/preview`,
+  `GET /api/preview/page`, and `GET /api/topics`. Preview routes accept only
+  an exact single parameter `chunk=<id>` matching `^[1-9]\d{0,18}$` (no empty
+  keys, duplicate keys, or extra parameters). `GET /api/topics` accepts
+  optional `module=<str>` and `top_k=<int>` (signed ASCII integer clamped to
+  `1..20`, default `8`) query parameters, requiring strict percent-encoding and
+  valid UTF-8 and rejecting empty query strings, duplicate keys, unknown
+  parameters, malformed percent escapes (e.g. `%ZZ` or trailing `%`), invalid
+  UTF-8 sequences (e.g. `%FF`), or non-integer `top_k` values. An omitted query
+  string is valid on `GET /api/topics` (returning all modules with default
+  `top_k = 8`), while a missing query string on preview routes or any malformed
+  query string returns `400 invalid_request` (after
+  Host/Origin/Fetch-Metadata/token checks). All other known routes require exact
+  request targets and reject any query string with `400 invalid_request`.
 - Request bodies and document text are never logged. Error messages must be
   safe for display and must not include document text.
 
@@ -82,15 +171,19 @@ diagnosable security rule, not a missing-token accident.
 | --- | --- | --- | --- |
 | `GET /api/session` | No body; no query; `X-Seekr-Client: 1`; exact Host; valid Origin/Sec-Fetch as above | `200 {token: string, limits: object}`; no config contents | `400 invalid_request`, `403 forbidden`, `405 method_not_allowed`, `500 internal_error` |
 | `GET /api/status` | Token; no body; no query | `200` status object; never loads a model or takes the lifecycle lock | `400 invalid_request`, `403 forbidden`, `405 method_not_allowed`, `409 busy` (shutdown has begun), `500 internal_error` |
-| `GET /api/roots` | Token; no body; no query | `200 {roots: string[], config_path: string, revision: string}`; roots in stored order and form | `400 invalid_request`, `403 forbidden`, `405 method_not_allowed`, `409 config_invalid`, `500 internal_error` |
-| `POST /api/roots` | Token; no query; JSON `{path: string, revision: string}` | `200 {roots, config_path, revision, daemon_restart_required: false (deprecated), warning: null}` | `400 invalid_request`, `400 invalid_root`, `400 roots_limit`, `403 forbidden`, `405 method_not_allowed`, `409 busy`, `409 stale_config`, `409 duplicate_root`, `409 config_invalid`, `413 payload_too_large`, `415 unsupported_media_type`, `500 internal_error`, `500 config_write_failed` |
-| `POST /api/roots/remove` | Token; no query; JSON `{path: string, revision: string}` | `200 {roots, config_path, revision, daemon_restart_required: false (deprecated), warning: null}` | `400 invalid_request`, `400 invalid_root`, `403 forbidden`, `405 method_not_allowed`, `409 busy`, `409 stale_config`, `409 daemon_active`, `409 config_invalid`, `413 payload_too_large`, `415 unsupported_media_type`, `500 internal_error`, `500 config_write_failed` |
+| `GET /api/pins` | Token; no query or body | `200 {"pins":[pin, ...]}` in creation order | `400 invalid_request`, `403 forbidden`, `405 method_not_allowed`, `409 config_invalid`, `500 internal_error`, `503 daemon_failure` |
+| `POST /api/pins` | Token; no query; JSON exactly `{"query":string}` | `201 {"pin":pin,"created":true}` or `200 {"pin":pin,"created":false}` for an existing topic | `400 invalid_request`, `403 forbidden`, `405 method_not_allowed`, `409 config_invalid`, `409 pins_limit`, `413 payload_too_large`, `415 unsupported_media_type`, `500 internal_error`, `503 daemon_failure` |
+| `DELETE /api/pins` | Token; no query; JSON exactly `{"query":string}` | `200 {"removed":boolean}` | `400 invalid_request`, `403 forbidden`, `405 method_not_allowed`, `413 payload_too_large`, `415 unsupported_media_type`, `500 internal_error` |
+| `GET /api/roots` | Token; no body; no query | `200 {roots: string[], resolved_roots: string[], config_path: string, revision: string}`; roots in stored order and form | `400 invalid_request`, `403 forbidden`, `405 method_not_allowed`, `409 config_invalid`, `500 internal_error` |
+| `POST /api/roots` | Token; no query; JSON `{path: string, revision: string}` | `200 {roots, resolved_roots, config_path, revision, daemon_restart_required: false (deprecated), warning: null}` | `400 invalid_request`, `400 invalid_root`, `400 roots_limit`, `403 forbidden`, `405 method_not_allowed`, `409 busy`, `409 stale_config`, `409 duplicate_root`, `409 config_invalid`, `413 payload_too_large`, `415 unsupported_media_type`, `500 internal_error`, `500 config_write_failed` |
+| `POST /api/roots/remove` | Token; no query; JSON `{path: string, revision: string}` | `200 {roots, resolved_roots, config_path, revision, daemon_restart_required: false (deprecated), warning: null}` | `400 invalid_request`, `400 invalid_root`, `403 forbidden`, `405 method_not_allowed`, `409 busy`, `409 stale_config`, `409 daemon_active`, `409 config_invalid`, `413 payload_too_large`, `415 unsupported_media_type`, `500 internal_error`, `500 config_write_failed` |
 | `GET /api/course` | Token; no body; no query | `200 {modules: [{name, display, weeks, files}]}` | `400 invalid_request`, `403 forbidden`, `405 method_not_allowed`, `409 busy`, `409 config_invalid`, `409 incompatible_index`, `500 internal_error`, `503 index_unavailable` |
+| `GET /api/topics` | Token; no body; optional query `module=<str>`, `top_k=<int>` (clamped `1..20`, default `8`) | `200 {topics: [{module, week, doc_count, terms}]}` | `400 invalid_request`, `403 forbidden`, `405 method_not_allowed`, `409 busy`, `409 config_invalid`, `409 incompatible_index`, `500 internal_error`, `503 index_unavailable` |
 | `GET /api/preview?chunk=<id>` | Token; no body; exact query `chunk=<^[1-9]\d{0,18}$>` | `200 {chunk, kind, path, locator, location, text, page_image}` | `400 invalid_request`, `403 forbidden`, `404 not_found`, `405 method_not_allowed`, `409 busy`, `409 config_invalid`, `409 incompatible_index`, `500 internal_error`, `503 index_unavailable` |
 | `GET /api/preview/page?chunk=<id>` | Token; no body; exact query `chunk=<^[1-9]\d{0,18}$>` | `200` raw `image/png` bytes (`Content-Type: image/png`, `Cache-Control: no-store`, `X-Content-Type-Options: nosniff`, no CORS) | `400 invalid_request`, `403 forbidden`, `404 not_found`, `405 method_not_allowed`, `409 busy`, `409 config_invalid`, `409 incompatible_index`, `500 internal_error`, `503 index_unavailable` |
 | `POST /api/open` | Token; no query; JSON `{chunk: int}` (`> 0`, strict integer, no unknown keys) | `200 {opened: true}` | `400 invalid_request`, `403 forbidden`, `404 not_found`, `405 method_not_allowed`, `409 busy`, `409 config_invalid`, `409 incompatible_index`, `413 payload_too_large`, `415 unsupported_media_type`, `500 internal_error`, `503 index_unavailable` |
-| `POST /api/search` | Token; no query; JSON `{query, mode?, k?, per_file?, path?, kind?, since?, module?, week?, spread?, rerank?, explain?}`; `rerank` and `explain` are strict booleans (default `false`); `rerank: true` with `mode: "keyword"` is `400 invalid_request` | `200 {hits: Hit[], took_ms: number, spread?: SpreadGroup[]}`; each hit carries an `explain` object only when `explain` was requested; runs concurrently with index jobs and watcher writes | `400 invalid_request`, `403 forbidden`, `405 method_not_allowed`, `409 busy` (shutting down; hybrid/vector during a model download; keyword lock/busy wait), `409 incompatible_index`, `409 config_invalid`, `413 payload_too_large`, `415 unsupported_media_type`, `500 internal_error`, `503 index_unavailable`, `503 model_unavailable`, `503 daemon_failure` |
-| `POST /api/similar` | Token; no query; JSON `{path: string (absolute), k?, per_file?, path_prefix?, kind?, since?, module?, week?}`; `k` 1-50 (default 10), `per_file` 1-10 (default 1), filters as for search | `200 {hits: Hit[], took_ms: number}`; hits similar to the file at `path` (the file itself is excluded); runs concurrently with index jobs and watcher writes | `400 invalid_request`, `403 forbidden`, `405 method_not_allowed`, `409 busy` (shutting down or during a model download), `409 incompatible_index`, `409 config_invalid`, `413 payload_too_large`, `415 unsupported_media_type`, `500 internal_error`, `503 index_unavailable` |
+| `POST /api/search` | Token; no query; JSON `{query, mode?, k?, per_file?, path?, kind?, since?, module?, week?, material?, spread?, rerank?, explain?}`; `rerank` and `explain` are strict booleans (default `false`); `rerank: true` with `mode: "keyword"` is `400 invalid_request`; `material` is a material type or `null` | `200 {hits: Hit[], took_ms: number, did_you_mean: string[], spread?: SpreadGroup[]}`; every hit carries `material_type` (string or `null`); each hit carries an `explain` object only when `explain` was requested; runs concurrently with index jobs and watcher writes | `400 invalid_request`, `403 forbidden`, `405 method_not_allowed`, `409 busy` (shutting down; hybrid/vector during a model download; keyword lock/busy wait), `409 incompatible_index`, `409 config_invalid`, `413 payload_too_large`, `415 unsupported_media_type`, `500 internal_error`, `503 index_unavailable`, `503 model_unavailable`, `503 daemon_failure` |
+| `POST /api/similar` | Token; no query; JSON `{path: string (absolute), k?, per_file?, path_prefix?, kind?, since?, module?, week?, material?}`; `k` 1-50 (default 10), `per_file` 1-10 (default 1), filters as for search, including `material` with the same validation and bounded over-fetch | `200 {hits: Hit[], took_ms: number}` (exactly these keys: no `did_you_mean`, since there are no typed words, and no `spread`); every hit carries `material_type`; hits similar to the file at `path` (the file itself is excluded); runs concurrently with index jobs and watcher writes | `400 invalid_request`, `403 forbidden`, `405 method_not_allowed`, `409 busy` (shutting down or during a model download), `409 incompatible_index`, `409 config_invalid`, `413 payload_too_large`, `415 unsupported_media_type`, `500 internal_error`, `503 index_unavailable` |
 | `POST /api/shutdown` | Token; no query; JSON exactly `{}` | `202 {stopping: true}`; the process stops after the response is sent | `400 invalid_request`, `403 forbidden`, `405 method_not_allowed`, `413 payload_too_large`, `415 unsupported_media_type`, `500 internal_error` |
 | `POST /api/index/paths` | Token; no query; JSON `{paths: string[]}`; 1-50 absolute path strings of at most 4,096 UTF-8 bytes each; every path must exist | `202 {job_id: string}`; an `index` job that indexes only those files/directories | `400 invalid_request`, `403 forbidden`, `405 method_not_allowed`, `409 busy`, `409 daemon_active`, `409 incompatible_index`, `409 config_invalid`, `413 payload_too_large`, `415 unsupported_media_type`, `500 internal_error`, `503 index_unavailable`, `503 model_unavailable` |
 | `POST /api/model/check` | Token; no query; JSON exactly `{}` | `202 {job_id: string}`; job result arrives through the job endpoint | `400 invalid_request`, `403 forbidden`, `405 method_not_allowed`, `409 busy`, `409 config_invalid`, `413 payload_too_large`, `415 unsupported_media_type`, `500 internal_error` |
@@ -116,6 +209,23 @@ The asset allowlist is exactly `("/", "/index.html", "/styles.css",
 Assets are loaded from package resources with
 `importlib.resources.files("seekr") / "web_assets"`, never from the working
 directory. `/` and `/index.html` serve the same packaged entry document.
+
+Pin responses use `{"query":string,"created_at":string,"spread":[...]}`.
+Seekr stores the first spelling and UTC creation timestamp in
+`pinned_topics.json` in the local state directory. Adding or removing a query
+trims surrounding whitespace and compares Unicode case-insensitively.
+Queries outside 1–200 characters after trimming receive `400 invalid_request`.
+The 51st distinct topic receives `409 pins_limit`. GET and POST compute the
+current Appears-in groups with keyword search, without loading a model.
+POST saves the pin before looking up its spread. GET and POST return an empty
+spread if the index is missing, empty, busy, incompatible, or unreadable.
+All three methods enforce
+the shared Host, Origin, Sec-Fetch-Site, and X-Seekr-Token checks
+(`403 forbidden` on failure).
+
+The roots service returns `resolved_roots` in the same order as `roots`,
+expanding home directories and resolving symlinks for result path display.
+If a path cannot be resolved, its stored spelling occupies that position.
 
 `GET /api/roots` uses the shared `RootsView` shape. Its `to_dict()` always
 includes `daemon_restart_required` and `warning`; for GET those are the defaults
@@ -211,7 +321,7 @@ Do not add undocumented keys to `limits`; the frontend may rely on these names.
     "message": null
   },
   "activity": {"lane": "idle | search | model_check | index | download", "job_id": null},
-  "service": {"running": true, "pid": 12345, "version": "0.3.0"}
+  "service": {"running": true, "pid": 12345, "version": "0.3.1"}
 }
 ```
 
@@ -331,6 +441,16 @@ Config-write safety details are part of the contract:
   (default null), and `week` is an optional week number (`"4"`) or inclusive
   range (`"3-5"`, default null). Invalid filter values or unknown/ambiguous
   modules are `400 invalid_request`.
+- `material` is an optional material type (default null): `past_paper`,
+  `coursework`, `lab`, `lecture`, or `notes`. Matching ignores case, and
+  spaces, hyphens and underscores are interchangeable (`"Past paper"` is
+  `past_paper`). Any other string, an empty string, or a non-string is
+  `400 invalid_request` with `fields.material`. When set, the search retrieves
+  a bounded candidate pool (`max(40, 4 × k)`, at most 200 hits, same mode,
+  filters and `per_file`), keeps hits whose inferred material type matches,
+  and returns at most `k` of them in the original order. The `spread`
+  candidates are filtered the same way. `POST /api/similar` accepts the same
+  `material` field with the same validation, pool, and ordering.
 - `spread` is an optional boolean (default `false`; non-booleans including
   `null` are `400 invalid_request`). When `true`, the response includes a
   `spread` array of `{module, week, first, chunk_ids}` groups summarizing where
@@ -341,9 +461,19 @@ Config-write safety details are part of the contract:
 - Preserve result ordering from `Searcher`/`get_hits`. Serialize `Hit` fields
   `chunk_id`, `path`, `locator`, `loc_start`, `snippet`, `score`, `kind`,
   `module`, `week`, `highlights` (`number[][]` of `[start, end]` character
-  offsets into `snippet`), `location`, and `posix_location`; omit `explain`
+  offsets into `snippet`), `location`, `posix_location`, and `material_type`
+  (`past_paper`, `coursework`, `lab`, `lecture`, `notes`, or `null`, inferred
+  from the folder and file names below the hit's configured root, or from the
+  file name alone when no root contains it); omit `explain`
   entirely (do not emit `explain: null`). Do not mislabel scores as confidence
   percentages. Rerank/explain controls are out of scope.
+- `did_you_mean` is always present: a list of alternative spellings of the
+  query, best first (at most three). It is filled only by a local search whose
+  keyword retrieval matched nothing for the typed words on a non-empty index;
+  when a single correction exists, its keyword matches are already used for
+  the hits. It is `[]` for a blank query, a missing or empty index, and a
+  daemon reply. `POST /api/similar` responses never include the field.
+  Clients may offer each entry as a new query.
 - `took_ms` is the server-measured search duration, excluding HTTP body parsing
   and response writing. It is a number, not a formatted string.
 - Keyword search bypasses the engine lane with the true read-only path below
@@ -631,6 +761,18 @@ model.
   named modules are sorted case-insensitively by `name`, with `display`
   formatted by `course.display_module(name)`, unique sorted non-null integer
   `weeks`, and total `files` across all indexed files in that module.
+- `GET /api/topics` computes deterministic TF-IDF key terms per
+  `(module, week)` directly from indexed chunks using a read-only Store without
+  loading any embedding model. Missing or empty databases return
+  `{"topics": []}`. Unassigned documents (`module is None`) are omitted;
+  buckets are sorted case-insensitively by `module` and ascending by `week`
+  (`null` last). Optional query parameters `module` (matching exact raw stored
+  name first without stripping leading/trailing whitespace, then unique
+  case-insensitive display name when no leading/trailing whitespace is present;
+  unmatched modules return `{"topics": []}`) and `top_k` (signed ASCII integer
+  clamped to `1..20`, default `8`) filter and bound the returned terms. Common
+  English stopwords, numeric-only tokens, and tokens shorter than 3 characters
+  are excluded.
 - `GET /api/preview?chunk=<id>` looks up an indexed chunk in a read-only Store
   and returns `{chunk, kind, path, locator, location, text, page_image}`. Unknown
   chunk IDs return `404 not_found`. `location` uses WSL-aware Windows path
@@ -735,19 +877,20 @@ request bodies, document text, tracebacks, or the token.
 | 404 | `not_found` | Unknown route, unknown path, missing allowlisted asset, or unknown/missing chunk or PDF preview page. Static, unknown, preview, and open routes. |
 | 404 | `job_not_found` | Unknown, expired, or malformed job ID. `GET /api/jobs/{job_id}`. |
 | 405 | `method_not_allowed` | Wrong method, including `OPTIONS`; no CORS/preflight response. Every route. |
-| 409 | `busy` | A second engine operation is active, a root write conflicts with the engine lane, a read/purge cannot obtain its snapshot within the bounded wait, hybrid/vector search or similar is requested during a model download, or the service is shutting down (status, search, similar, root writes and job starts refuse new work once shutdown has begun). `GET /api/status`, `POST /api/search`, `POST /api/similar`, `POST /api/roots`, `POST /api/roots/remove`, `POST /api/model/check`, `POST /api/index`, `POST /api/reindex`, `POST /api/setup/download`, `GET /api/course`, `GET /api/preview`, `GET /api/preview/page`, `POST /api/open`. |
+| 409 | `busy` | A second engine operation is active, a root write conflicts with the engine lane, a read/purge cannot obtain its snapshot within the bounded wait, hybrid/vector search or similar is requested during a model download, or the service is shutting down (status, search, similar, root writes and job starts refuse new work once shutdown has begun). `GET /api/status`, `POST /api/search`, `POST /api/similar`, `POST /api/roots`, `POST /api/roots/remove`, `POST /api/model/check`, `POST /api/index`, `POST /api/reindex`, `POST /api/setup/download`, `GET /api/course`, `GET /api/topics`, `GET /api/preview`, `GET /api/preview/page`, `POST /api/open`. |
+| 409 | `pins_limit` | Adding a distinct topic would exceed the 50-pin limit. `POST /api/pins`. |
 | 409 | `stale_config` | Revision mismatch or an external edit was detected before replace. `POST /api/roots`, `POST /api/roots/remove`. |
 | 409 | `daemon_active` | A seekr daemon socket is live and a web index or folder removal was requested. `POST /api/index`, `POST /api/reindex`, `POST /api/roots/remove`. |
-| 409 | `incompatible_index` | Stored model/schema/quantization metadata is incompatible with the config. Local search, `POST /api/index`, `GET /api/course`, `GET /api/preview`, `GET /api/preview/page`, `POST /api/open`. |
+| 409 | `incompatible_index` | Stored model/schema/quantization metadata is incompatible with the config. Local search, `POST /api/index`, `GET /api/course`, `GET /api/topics`, `GET /api/preview`, `GET /api/preview/page`, `POST /api/open`. |
 | 409 | `duplicate_root` | The canonical path already exists in roots. `POST /api/roots`. |
-| 409 | `config_invalid` | Config is malformed, unsupported, ambiguous, or unsafe to edit. `GET /api/roots`, `POST /api/roots`, `POST /api/roots/remove`, `GET /api/course`, `GET /api/preview`, `GET /api/preview/page`, `POST /api/open`, `POST /api/search`, `POST /api/model/check`, `POST /api/index`, `POST /api/reindex`, `POST /api/setup/download`. Status reports invalid config in its `200` body instead. |
+| 409 | `config_invalid` | Config is malformed, unsupported, ambiguous, or unsafe to edit. `GET /api/pins`, `POST /api/pins`, `GET /api/roots`, `POST /api/roots`, `POST /api/roots/remove`, `GET /api/course`, `GET /api/topics`, `GET /api/preview`, `GET /api/preview/page`, `POST /api/open`, `POST /api/search`, `POST /api/model/check`, `POST /api/index`, `POST /api/reindex`, `POST /api/setup/download`. Status reports invalid config in its `200` body instead. |
 | 413 | `payload_too_large` | Body exceeds 64 KiB. Body-taking routes. |
 | 415 | `unsupported_media_type` | Wrong Content-Type, unsupported charset, or chunked transfer encoding. Body-taking routes. |
 | 500 | `internal_error` | Unexpected server failure or opener launch failure with no safe-specific code. Every route. |
 | 500 | `config_write_failed` | Validated config could not be written/replaced. `POST /api/roots`, `POST /api/roots/remove`. |
-| 503 | `index_unavailable` | Index inspection reports `error` (corrupt/unreadable database). Status still returns `200` with `index.state = "error"`. `POST /api/search`, `POST /api/index`, `GET /api/course`, `GET /api/preview`, `GET /api/preview/page`, `POST /api/open`. |
+| 503 | `index_unavailable` | Index inspection reports `error` (corrupt/unreadable database). Status still returns `200` with `index.state = "error"`. `POST /api/search`, `POST /api/index`, `GET /api/course`, `GET /api/topics`, `GET /api/preview`, `GET /api/preview/page`, `POST /api/open`. |
 | 503 | `model_unavailable` | Hybrid/vector search or index requested while the model is known unavailable. `POST /api/search`, `POST /api/index`, `POST /api/reindex`. |
-| 503 | `daemon_failure` | A reachable daemon failed a search/protocol interaction; do not hide it with a cold local retry. `POST /api/search`. |
+| 503 | `daemon_failure` | A reachable daemon failed a search/protocol interaction; do not hide it with a cold local retry. `POST /api/search`, `GET /api/pins`, `POST /api/pins`. |
 
 Error precedence: Host (403); route existence (404, except `OPTIONS`, which is
 405 before routing and before token/fetch checks); known-route method (405);
@@ -804,7 +947,8 @@ Referrer-Policy: no-referrer
   routes accept only server-indexed positive integer chunk IDs (`/api/preview`,
   `/api/preview/page`, `/api/open`), and `/api/open` executes only the
   allowlisted argv produced by `seekr.opener.open_command` without a shell. The
-  asset allowlist is exact: `/`, `/index.html`, `/styles.css`, `/app.js`; missing
+  asset allowlist is exact: `/`, `/index.html`, `/quick`, `/styles.css`,
+  `/app.js`, `/flows.js`; missing
   assets are `404`.
 
 ## Backend protocol and DTOs
@@ -821,6 +965,7 @@ class WebBackend(Protocol):
     def add_root(self, path: str, revision: str) -> RootsView: ...
     def remove_root(self, path: str, revision: str) -> RootsView: ...
     def course(self) -> CourseView: ...
+    def topics(self, module: str | None = None, top_k: int = 8) -> TopicsView: ...
     def preview(self, chunk_id: int) -> PreviewView: ...
     def preview_page_png(self, chunk_id: int) -> bytes: ...
     def open_chunk(self, chunk_id: int) -> None: ...
@@ -839,25 +984,40 @@ must respect the lane, daemon, read-only, and lifecycle rules above.
 DTOs are frozen dataclasses with `to_dict()` methods:
 
 - `HitDTO(chunk_id, path, locator, loc_start, snippet, score, kind,
-  module=None, week=None, highlights=(), location="", posix_location="")`;
+  module=None, week=None, highlights=(), location="", posix_location="",
+  explain=None, material_type=None)`;
   `highlights` is `tuple[tuple[int, int], ...]` and serializes to `number[][]`
   of `[start, end]` offsets; `location` is the human-readable display location
   (Windows drive path when on WSL and mounted from a drive letter, otherwise
-  POSIX path) and `posix_location` always uses the POSIX path; no `explain`
-  field, and `to_dict()` must not emit `explain`.
+  POSIX path) and `posix_location` always uses the POSIX path.
+  `material_type=None` always serializes (string or `null`). Optional
+  `explain` is emitted only when requested (see non-browser clients below).
 - `CourseModuleDTO(name, display, weeks=(), files=0)` and
   `CourseView(modules=())` serialize to
   `{"modules": [{"name": str, "display": str, "weeks": int[], "files": int}]}`.
+- `WeekTopicDTO(module, week=None, doc_count=0, terms=())` and
+  `TopicsView(topics=())` serialize to
+  `{"topics": [{"module": str, "week": int | null, "doc_count": int, "terms": str[]}]}`.
 - `PreviewView(chunk, kind, path, locator, location, text, page_image=False)`
   serializes to `{"chunk", "kind", "path", "locator", "location", "text", "page_image"}`.
 - `SearchRequest(query, mode="hybrid", k=10, per_file=2, path=None, kind=None,
-  since=None, module=None, week=None, spread=False)`. `to_query_kwargs()` maps
+  since=None, module=None, week=None, spread=False, rerank=False, explain=False,
+  material=None)`; the HTTP layer stores `material` in canonical form.
+  `to_query_kwargs()` maps
   wire field `path` to `get_hits(path_prefix=...)` and returns exactly `query`,
   `mode`, `k`, `per_file`, `path_prefix`, `kind`, `since`, `module`, and `week`.
-  The caller chooses `use_daemon` and the read-only keyword path.
-- `SearchResult(hits: tuple[HitDTO, ...], took_ms: float, spread: tuple[dict[str, object], ...] | None = None)`
-  serializes to `{"hits": [...], "took_ms": number}`, including `"spread": [...]`
-  only when `spread` is not `None`.
+  The caller chooses `use_daemon` and the read-only keyword path, and passes
+  `rerank` and `explain` explicitly from the request fields. `material` is not
+  a `get_hits` keyword; the backend filters the returned hits by it.
+- `SearchResult(hits: tuple[HitDTO, ...], took_ms: float, spread: tuple[dict[str, object], ...] | None = None, did_you_mean: tuple[str, ...] | None = ())`
+  serializes to `{"hits": [...], "took_ms": number, "did_you_mean": [...]}`,
+  omitting `"did_you_mean"` when it is `None` and including `"spread": [...]`
+  only when `spread` is not `None`. The `POST /api/similar` route always
+  serializes its result with `spread=None` and `did_you_mean=None`, so its body
+  is exactly `{hits, took_ms}` whatever the backend returns.
+- `SimilarRequest(path, k=10, per_file=1, path_prefix=None, kind=None,
+  since=None, module=None, week=None, material=None)`; the HTTP layer stores
+  `material` in canonical form.
 - `RootsView(roots: tuple[str, ...], config_path, revision,
   daemon_restart_required=False, warning=None)` serializes all five fields;
   GET uses the defaults noted above.

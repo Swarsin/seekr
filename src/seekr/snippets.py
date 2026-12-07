@@ -13,6 +13,12 @@ __all__ = ["Snippet", "make_snippet", "stem_terms"]
 
 _TOKEN_RE = re.compile(r"\w+", re.UNICODE)
 _LINE_NOISE_RE = re.compile(r"^[ \t]*(?:#{1,6}[ \t]+|>[ \t]+|[-*+][ \t]+)+")
+_ATX_HEADING_RE = re.compile(r"^[ \t]*(?:>[ \t]+)*#{1,6}[ \t]")
+_CLOSING_HASHES_RE = re.compile(r"[ \t]+#+[ \t]*$")
+_UNDERLINE_RE = re.compile(r"^[ \t]*(?:=+|-{2,})[ \t]*$")
+# Invisible characters that separate words without being whitespace; PDF and
+# word-processor exports use them where a heading meets its first paragraph.
+_INVISIBLE_BREAKS = str.maketrans(dict.fromkeys("\u200b\u2060\ufeff", " "))
 _SENTENCE_SPLIT_RE = re.compile(r"(?<=[.!?])\s+")
 
 _STEMMER = snowballstemmer.stemmer("porter")
@@ -43,8 +49,16 @@ def stem_terms(text: str) -> set[str]:
 def _clean_text(text: str) -> str:
     if not isinstance(text, str) or not text:
         return ""
-    cleaned_lines = [_LINE_NOISE_RE.sub("", line) for line in text.splitlines()]
+    cleaned_lines = [_clean_line(line) for line in text.translate(_INVISIBLE_BREAKS).splitlines()]
     return " ".join(" ".join(cleaned_lines).split())
+
+
+def _clean_line(line: str) -> str:
+    if _UNDERLINE_RE.match(line):
+        return ""
+    if _ATX_HEADING_RE.match(line):
+        line = _CLOSING_HASHES_RE.sub("", line)
+    return _LINE_NOISE_RE.sub("", line)
 
 
 def _sentence_spans(cleaned: str) -> list[tuple[int, int]]:

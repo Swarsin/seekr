@@ -36,6 +36,9 @@ def config_dir(*, platform: str = sys.platform) -> Path:
 
 def data_dir(*, platform: str = sys.platform) -> Path:
     """Return the directory holding the index database."""
+    override = os.environ.get("SEEKR_DATA_DIR")
+    if override:
+        return Path(override).expanduser().resolve()
     if platform.startswith("linux"):
         return _xdg("XDG_DATA_HOME", Path(".local") / "share")
     return Path(_dirs(platform).user_data_dir)
@@ -43,6 +46,9 @@ def data_dir(*, platform: str = sys.platform) -> Path:
 
 def state_dir(*, platform: str = sys.platform) -> Path:
     """Return the directory for runtime state such as the service file."""
+    override = os.environ.get("SEEKR_STATE_DIR")
+    if override:
+        return Path(override).expanduser().resolve()
     return Path(_dirs(platform).user_state_dir)
 
 

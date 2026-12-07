@@ -15,18 +15,21 @@ not need a second mapping layer.
 from __future__ import annotations
 
 import hashlib
+import json
 import os
 import stat
 import tempfile
 import threading
 import tomllib
-from collections.abc import Callable, Sequence
-from dataclasses import dataclass
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 from . import pathnorm
 from .config import Config, ConfigError, load_config
-from .web_contract import ApiError
+from .locks import FileLock
+from .paths import state_dir
+from .web_contract import PIN_QUERY_CHARS, PINS_MAX, ApiError
 
 __all__ = [
     "ROOTS_LIMIT",
@@ -36,16 +39,145 @@ __all__ = [
     "add_root",
     "config_revision",
     "inspect_config",
+    "read_pins",
     "read_roots",
     "remove_root",
     "set_roots",
     "toml_string",
+    "update_pin",
 ]
 
 ROOTS_LIMIT = 50
 ROOT_PATH_BYTES = 4096
 _MISSING_REVISION = hashlib.sha256(b"").hexdigest()
 _WRITE_LOCK = threading.Lock()
+SETTINGS_KEYS = frozenset({"week_pattern", "course_structure", "poll_interval_seconds"})
+
+
+def config_values(config_path: Path) -> dict[str, object]:
+    """Return editable settings and their byte revision from one snapshot."""
+    with _WRITE_LOCK:
+        path = _absolute(config_path)
+        raw = _read_raw(path)
+        cfg = _load_validated(path)
+        if _current_raw(path) != raw:
+            raise ApiError(409, "stale_config", "config changed; reload settings")
+        return {"revision": _revision(raw), **{key: getattr(cfg, key) for key in SETTINGS_KEYS}}
+
+
+def set_config_values(
+    config_path: Path, values: Mapping[str, object], revision: str
+) -> dict[str, object]:
+    """CAS edit of scalar settings, preserving all unedited bytes and comments.
+
+    Like the roots editor, refuses ambiguous/multiline/quoted editable keys
+    rather than rewriting arbitrary TOML or silently losing user content.
+    """
+    unknown = set(values) - SETTINGS_KEYS
+    if unknown:
+        raise ApiError(400, "invalid_request", "unknown settings field")
+    with _WRITE_LOCK:
+        path = _absolute(config_path)
+        if path.is_symlink():
+            raise _config_invalid(path, "refusing to replace a symlink config file")
+        raw = _read_raw(path)
+        parsed = _parse_toml(raw, path)
+        if not isinstance(revision, str) or revision != _revision(raw):
+            raise ApiError(409, "stale_config", "config changed; reload settings")
+        cfg = _load_validated(path)
+        for key, value in values.items():
+            try:
+                replace(cfg, **{key: value})
+            except (ConfigError, TypeError, ValueError) as exc:
+                raise ApiError(400, "invalid_request", str(exc), {key: str(exc)}) from exc
+        expected = dict(parsed, **values)
+        text = raw.decode("utf-8")
+        edits: list[tuple[int, int, str]] = []
+        found: set[str] = set()
+        table = False
+        multiline = None
+        offset = 0
+        for raw_line in _physical_lines(text):
+            line = _line_content(raw_line)
+            visible, multiline = _visible_indices(line, multiline)
+            if line.lstrip().startswith("[") and visible:
+                table = True
+            equals = next((i for i in visible if line[i] == "="), None)
+            if equals is not None and not table:
+                key = line[:equals].strip()
+                normalized = _normalise_key(key)
+                if len(normalized) == 1 and normalized[0] in values:
+                    name = normalized[0]
+                    if key != name or name in found or multiline is not None:
+                        raise _config_invalid(path, "unsupported editable settings expression")
+                    found.add(name)
+                    start = equals + 1
+                    while start < len(line) and line[start] in " \t":
+                        start += 1
+                    # Find the real comment, not a # inside a quoted regex.
+                    comment = len(line)
+                    for i, char in enumerate(line):
+                        if char == "#":
+                            try:
+                                prefix = tomllib.loads(line[:i])
+                            except tomllib.TOMLDecodeError:
+                                continue
+                            if prefix == {name: parsed[name]}:
+                                comment = i
+                                break
+                    end = len(line[:comment].rstrip(" \t"))
+                    value = values[name]
+                    encoded = (
+                        toml_string(value) if isinstance(value, str)
+                        else str(value).lower()
+                    )
+                    edits.append((offset + start, offset + end, encoded))
+            offset += len(raw_line)
+        for start, end, encoded in reversed(edits):
+            text = text[:start] + encoded + text[end:]
+        # Prepend missing top-level keys so existing tables cannot capture them.
+        newline = _preferred_newline(text)
+        additions = []
+        for key in sorted(set(values) - found):
+            value = values[key]
+            encoded = toml_string(value) if isinstance(value, str) else str(value).lower()
+            additions.append(f"{key} = {encoded}{newline}")
+        candidate = ("".join(additions) + text).encode("utf-8")
+        if _parse_toml(candidate, path) != expected:
+            raise _config_invalid(path, "candidate settings do not match the requested change")
+        try:
+            existing_mode = stat.S_IMODE(path.stat().st_mode)
+        except FileNotFoundError:
+            existing_mode = 0o600
+        except OSError as exc:
+            raise _config_invalid(path, f"cannot inspect config file: {_safe_message(exc)}") from exc
+        temporary = None
+        try:
+            _ensure_parent(path.parent)
+            fd, name = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.", suffix=".tmp")
+            temporary = Path(name)
+            if hasattr(os, "fchmod"):  # absent on Windows before Python 3.13
+                os.fchmod(fd, existing_mode)
+            with os.fdopen(fd, "wb") as handle:
+                handle.write(candidate)
+                handle.flush()
+                os.fsync(handle.fileno())
+            _load_validated(temporary)
+            if _current_raw(path) != raw:
+                raise ApiError(409, "stale_config", "config changed; reload settings")
+            if path.is_symlink():
+                raise _config_invalid(path, "refusing to replace a symlink config file")
+            os.replace(temporary, path)
+            temporary = None
+            _fsync_directory(path.parent)
+        except OSError as exc:
+            raise ApiError(500, "config_write_failed", "could not write settings") from exc
+        finally:
+            if temporary is not None:
+                temporary.unlink(missing_ok=True)
+        updated = replace(cfg, **values)
+        return {"revision": _revision(candidate),
+                **{key: getattr(updated, key) for key in SETTINGS_KEYS}}
 
 
 @dataclass(frozen=True)
@@ -777,3 +909,60 @@ def _rewrite_roots(
                 pass
 
     return RootsConfig(path=config_path, roots=new_roots, revision=_revision(candidate))
+
+
+def read_pins() -> list[dict[str, str]]:
+    path = state_dir() / "pinned_topics.json"
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (FileNotFoundError, UnicodeError, json.JSONDecodeError):
+        return []
+    if not isinstance(data, list):
+        return []
+    pins = []
+    seen = set()
+    for row in data:
+        if not isinstance(row, dict):
+            continue
+        if not isinstance(row.get("query"), str) or not isinstance(row.get("created_at"), str):
+            continue
+        query = row["query"].strip()
+        key = query.casefold()
+        if not 1 <= len(query) <= PIN_QUERY_CHARS or key in seen:
+            continue
+        seen.add(key)
+        pins.append({"query": query, "created_at": row["created_at"]})
+        if len(pins) == PINS_MAX:
+            break
+    return pins
+
+
+def update_pin(query: str, created_at: str | None) -> tuple[dict[str, str] | None, bool]:
+    """Add a timestamped query or remove it when created_at is None."""
+    path = state_dir() / "pinned_topics.json"
+    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    with FileLock(path.with_suffix(".lock")):
+        pins = read_pins()
+        key = query.casefold()
+        pin = next((row for row in pins if row["query"].casefold() == key), None)
+        if created_at is None:
+            if pin is None:
+                return None, False
+            pins.remove(pin)
+        else:
+            if pin is not None:
+                return pin, False
+            if len(pins) >= PINS_MAX:
+                raise ApiError(409, "pins_limit", f"at most {PINS_MAX} topics can be pinned")
+            pin = {"query": query, "created_at": created_at}
+            pins.append(pin)
+        fd, temporary = tempfile.mkstemp(dir=path.parent, prefix=".pinned_topics.", suffix=".tmp")
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                json.dump(pins, handle, ensure_ascii=False)
+                handle.flush()
+                os.fsync(handle.fileno())
+            os.replace(temporary, path)
+        finally:
+            Path(temporary).unlink(missing_ok=True)
+    return pin, True

@@ -24,7 +24,7 @@ import threading
 import time
 from collections.abc import Iterator
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -129,6 +129,41 @@ def json_headers(token: str, **extra: str) -> dict[str, str]:
     headers = {"X-Seekr-Token": token, "Content-Type": "application/json"}
     headers.update(extra)
     return headers
+
+
+@pytest.mark.parametrize("path,method,body", [
+    ("/api/setup/suggestions", "GET", None),
+    ("/api/config", "GET", None),
+    ("/api/config", "POST", b'{"revision":"fixture","course_structure":false}'),
+    ("/api/watch/pause", "POST", b"{}"),
+    ("/api/watch/resume", "POST", b"{}"),
+    ("/api/setup/scan", "POST", b"{}"),
+])
+def test_desktop_routes_keep_auth_and_method_contract(path, method, body):
+    backend = FakeWebBackend()
+    with running_server(backend) as (server, _):
+        assert request(server, method, path, body=body).status == 403
+        assert not backend.calls
+        token = fetch_token(server)
+        response = request(server, method, path, headers=json_headers(token), body=body)
+        assert response.status == 200
+        assert not response.header("access-control-allow-origin")
+        assert response.one_header("cache-control") == "no-store"
+        assert request(server, "OPTIONS", path).status == 405
+        assert request(server, "DELETE", path, headers=json_headers(token)).status == 405
+
+
+def test_quick_is_same_document_with_same_security():
+    with running_server(FakeWebBackend()) as (server, _):
+        headers = {"Origin": server.url}
+        main = request(server, "GET", "/", headers=headers)
+        quick = request(server, "GET", "/quick", headers=headers)
+        assert quick.status == 200
+        assert quick.body == main.body
+        assert quick.one_header("content-security-policy") == main.one_header(
+            "content-security-policy"
+        )
+        assert request(server, "GET", "/quick").status == 403
 
 
 def raw_exchange(
@@ -787,7 +822,7 @@ def test_search_full_filters_and_empty_hits() -> None:
             body=json.dumps(payload).encode(),
         )
         assert response.status == 200
-        assert response.json() == {"hits": [], "took_ms": 0.25}
+        assert response.json() == {"hits": [], "took_ms": 0.25, "did_you_mean": []}
         assert backend.calls[-1][1]["request"] == SearchRequest(
             query="needle",
             mode="keyword",
@@ -2338,6 +2373,7 @@ def test_hit_dto_has_labels() -> None:
         "highlights": [],
         "location": "",
         "posix_location": "",
+        "material_type": None,
     }
 
     backend = FakeWebBackend(search_result=SearchResult(hits=(hit,), took_ms=1.0))
@@ -2372,6 +2408,7 @@ def test_search_with_spread_returns_groups() -> None:
     assert with_spread.to_dict() == {
         "hits": [],
         "took_ms": 1.2,
+        "did_you_mean": [],
         "spread": [
             {"module": "machine-learning", "week": 2, "first": True, "chunk_ids": [2]},
             {"module": "machine-learning", "week": 4, "first": False, "chunk_ids": [1]},
@@ -2663,7 +2700,9 @@ def test_similar_happy_path_maps_request_and_response() -> None:
     with running_server() as (server, backend):
         default = _post(server, "/api/similar", {"path": _abs("opencode", "a.md")})
         assert default.status == 200
-        assert default.json() == SEARCH_RESULT.to_dict()
+        # Similarity has no typed words, so the route never sends did_you_mean.
+        assert default.json() == replace(SEARCH_RESULT, did_you_mean=None).to_dict()
+        assert set(default.json()) == {"hits", "took_ms"}
         sent = backend.calls[-1][1]["request"]
         assert sent == SimilarRequest(path=_abs("opencode", "a.md"))
 

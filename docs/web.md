@@ -4,6 +4,32 @@ Seekr’s local web interface lets you add or remove folders, download the local
 
 **Words used here.** The **index** is Seekr’s local SQLite database of extracted text, passages, and vectors. The **embedding model** is a local model that turns text into vectors for meaning search; the default is `BAAI/bge-small-en-v1.5`. **Hybrid** search combines exact-word and meaning-based matches. The **service** (`seekr service start`) is a background process that serves this web interface, keeps the model warm, and keeps the index current. `seekr web` starts it for you.
 
+## Setup, Settings and desktop quick search (development)
+
+An empty profile opens a three-step course wizard: choose a folder, inspect a
+model-free scan, then index and start searching. File-processing progress is
+real but not an exact percentage: batched embedding/saving can still be running.
+Partial indexing is reported explicitly. The browser still offers the explicit
+model-download panel when needed; the desktop app uses its bundled model and
+never starts a download from the wizard.
+
+**Settings** edits week patterns, course labels and network-drive polling
+intervals without replacing the rest of your TOML config. If another client
+changes config, reload settings before retrying. **Folders** retains the
+existing add/remove flow; **Rebuild index** asks for confirmation.
+Copy diagnostics excludes document text, tokens and raw service output.
+
+In the desktop app, Settings also controls the global shortcut, start at login
+and strictly opt-in signed updates. Quick search uses the same UI and search API
+at `/quick`; the compact Spotlight-style window treats the query field as a
+combobox. Results refresh shortly after you stop typing, show up to eight
+two-line rows (file, course pill and locator, then the snippet), highlight the
+first row, and keep Arrow keys and Enter on the results. Enter previews the
+selected passage in the main window, Ctrl/⌘+Enter opens the file, and Escape
+hides the quick window (in a browser it leaves the query field). Browser use
+does not require Tauri. See [desktop development installation](install-desktop.md)
+for the outstanding native acceptance gates; these features are not a 1.0 release.
+
 ## Start and stop
 
 From a terminal where Seekr is installed, run:
@@ -39,7 +65,7 @@ seekr web --open-browser
 
 When no folders are configured yet (or when the local embedding model is unavailable), the **Set up Seekr** panel appears at the top of the **Search** tab so you can add a folder directly or download the search model in one click. You can also manage folders at any time on the **Folders** tab.
 
-Seekr searches only the folders listed there; it does not scan your whole home folder. Supported files include PDFs with embedded text, Markdown, plain text, source code, transcripts, Word documents (`.docx`), slides (`.pptx`), and Jupyter notebooks (`.ipynb`). Scanned image-only PDFs are not OCRed. A missing `roots` key, or `roots = []`, means no folders; Seekr does not assume the example paths in the README.
+Seekr searches only the folders listed there; it does not scan your whole home folder. Supported files include PDFs with embedded text, Markdown, HTML, LaTeX (`.tex`), Org, plain text, source code, transcripts, Word documents (`.docx`), slides (`.pptx`), and Jupyter notebooks (`.ipynb`). Scanned image-only PDFs are indexed without text unless optional offline OCR is enabled in `config.toml` (`ocr_mode`); there is no OCR control in this interface. A missing `roots` key, or `roots = []`, means no folders; Seekr does not assume the example paths in the README.
 
 To add a folder:
 
@@ -76,6 +102,17 @@ The **Local model** panel in **Index status** shows:
 **Check model** checks local availability only; it never downloads. Exact-words search keeps working while the model is missing or unavailable. If the model is unavailable, **Update index** is disabled until the model is downloaded or a check succeeds.
 
 ## Update the index
+
+### Status popover
+
+The badge in the masthead always shows the current state in a few words:
+**Ready · 1,204 docs**, **Updating index…**, **Not indexed yet**, **Index needs
+rebuilding**, **Index can’t be read**, **Settings need fixing**, or **Offline**,
+with a colour that reflects its severity. Choose the badge to open the **Index
+status** panel as a popover over the page; it holds the index, local model,
+background service, and current task sections described below. **Refresh**
+re-reads status without reloading the page. **Close**, Escape, or a click
+outside the panel dismisses it; **Close** and Escape return focus to the badge.
 
 **Update index** starts an asynchronous, incremental scan of the configured folders. The page polls real status about once a second and shows elapsed time, then final counts: added, updated, unchanged, removed, and skipped files. It lists per-file errors and warnings, showing up to 100 of each with full totals and a truncation note.
 
@@ -114,23 +151,36 @@ Directly under the match options, **Module**, **Week from**, and **Week to** dro
 Expand **Filters** for additional filters:
 
 - **Folder or path starts with** — a literal full-path prefix. Use a full path; `~` is not expanded in this filter.
-- **File type** — Any type, PDF, Markdown, Plain text, Source code, Transcript, Word (`.docx`), Slides (`.pptx`), or Notebook (`.ipynb`).
+- **File type** — Any type, PDF, Markdown (including HTML, LaTeX and Org), Plain text, Source code, Transcript, Word (`.docx`), Slides (`.pptx`), or Notebook (`.ipynb`).
+- **Material** — All, Lecture, Notes, Past paper, Coursework, or Lab (inferred from folder and file names under each configured root). Changing **Material** immediately reruns an active search.
 - **Changed** — Any time, the last day, week, 30 days, or year, or a specific **Since date**.
 - **Most results** — 1 to 50; default 10. **Passages per file** — 1 to 10; default 2.
 
 **Clear filters** resets all filters (including **Module** and **Week from** / **Week to**) back to their defaults.
 
+### Topics by week
+
+Expand **Topics by week** to browse key terms grouped by module and week (`GET /api/topics`). Choosing a topic chip fills the search box, scopes the search to that module (and week when labelled; unlabelled **No week** chips scope by module only), collapses the panel, moves focus to the search box, and runs the search immediately.
+
+### Pinned topics
+
+Choose **Pin topic** next to the search box to save the current query, and open **Pinned topics** below the filters to see the saved list. A topic is 1–200 characters, duplicates are ignored, and the list holds up to 50. Each row repeats the query with an **Appears in** summary of the modules and weeks that currently match it; choose the query to search it again, or **Remove** to delete it. The chips follow index updates while the list is open, and saved topics stay listed even when the index or service is temporarily unavailable.
+
 ### Appears in, results, preview, and opening files
 
 When a search matches across course modules or weeks, an **Appears in** strip displays clickable chips per module (such as `Week 1 (first)`, `Week 3`, or `other`). Clicking a chip filters the displayed results to that group; clicking it again or choosing **All results** clears the group filter.
 
-Each result card shows a header (`Module · Week N · file · location`, omitting missing segments), a file-type tag, the full path, a human-readable locator in the margin, and the matching passage with stemmed query highlights rendered safely as `<mark>` text nodes (paths and snippets are never interpreted as HTML).
+Each result card stacks its information: a pill row with the module, week, inferred material type, file type, and a human-readable locator (omitting missing values), then the file name, then the full path, and finally the matching passage on its own line with stemmed query highlights rendered safely as `<mark>` text nodes (paths and snippets are never interpreted as HTML).
 
-Click any result card (or its **Preview** button) to open the **Preview** panel:
+When keyword matching finds no exact hit on a non-empty index and an indexed spelling is close to a mistyped query word, a clickable **Did you mean** bar appears above the results (on both `/` and `/quick`); choosing a suggestion fills the query box and reruns the search immediately.
 
-- Shows the full passage text and, for PDF files on disk, renders the matching page image directly in the panel.
+Click any result card (or its **Preview** button) to open the **Preview** panel. On a wide window, such as the desktop app’s default 1100×760 window, the preview opens as a split beside the results; below 860px it becomes a slide-over drawer over the results with a dimmed backdrop. **Close**, Escape, or a click on the backdrop dismisses it and returns focus to the card that opened it. The panel shows:
+
+- The full passage text; for PDF files on disk, the matching page image rendered directly in the panel.
 - **Open file** launches the source file at its page, line, or slide in your local desktop application (including WSL-to-Windows path translation when running under WSL). On Windows and macOS, PDFs and Office files use their default application, and code and text files open in `$EDITOR`, Notepad or the macOS text editor, so a script is never executed. `$SEEKR_OPENER`, read by the service when it starts, overrides the opener on every platform. The service starts the opener without waiting for it to exit, so an opener that fails after it has started is not reported in the web UI; `seekr open` in a terminal waits and does report it.
 - **Copy location** copies the formatted location (for example `/path/to/report.pdf (page 3)` or a Windows path on WSL). Turn on **POSIX path** to switch both the displayed location and **Copy location** output to the POSIX path. If the browser cannot access the clipboard, Seekr shows a selected read-only field; press Ctrl+C (or ⌘C) to copy.
+
+A hybrid search whose results contain no exact-word highlights still shows the closest semantic passages and adds a low-confidence note — **No exact word matches — showing closest semantic passages** — with **Try Exact words** to rerun the query in keyword mode. The note disappears as soon as a result contains a highlighted query term.
 
 ### Keyboard shortcuts
 
@@ -201,7 +251,7 @@ Removing a folder with **Remove** updates `config.toml` and removes indexed entr
 
 Limits: 2,000 query characters; 1–50 results; 1–10 passages per file; 50 folders; 4,096 UTF-8 bytes per submitted folder path; 64 KiB request bodies; 20 recent jobs in memory.
 
-Not included in this release: OCR for scanned PDFs, uploads, remote file access, cancel/pause/queue for jobs, authentication accounts or multi-user access, LAN/public access, editing model or database settings, full rebuilds, force flags, daemon management, saved searches, chat/LLM answers, similarity browsing, and reranker or score-explanation controls. The web interface is a single-user tool; use the CLI for terminal workflows.
+Not included in this release: OCR controls in the web interface (set `ocr_mode` in `config.toml`), uploads, remote file access, cancel/pause/queue for jobs, authentication accounts or multi-user access, LAN/public access, editing model or database settings, full rebuilds, force flags, daemon management, saved searches, chat/LLM answers, similarity browsing, and reranker or score-explanation controls. The web interface is a single-user tool; use the CLI for terminal workflows.
 
 ## Related documentation
 

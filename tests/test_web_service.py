@@ -335,7 +335,7 @@ def test_terminal_model_check_releases_lane_before_job_is_visible(
     with _service(config_path, tmp_path) as service:
         first = _wait_job(service, service.start_model_check())
         assert first.state == "succeeded"
-        assert service.status().activity == {"lane": "idle", "job_id": None}
+        assert service.status().activity == {"lane": "idle", "job_id": None, "watch_paused": False}
 
         second = _wait_job(service, service.start_model_check())
         assert second.state == "succeeded"
@@ -351,7 +351,7 @@ def test_terminal_index_job_releases_lane_before_job_is_visible(
     with _service(config_path, tmp_path) as service:
         first = _wait_job(service, service.start_index())
         assert first.state == "succeeded"
-        assert service.status().activity == {"lane": "idle", "job_id": None}
+        assert service.status().activity == {"lane": "idle", "job_id": None, "watch_paused": False}
 
         second = _wait_job(service, service.start_model_check())
         assert second.state == "succeeded"
@@ -542,7 +542,7 @@ def test_status_missing_empty_ready_incompatible_and_error(tmp_path: Path) -> No
         assert missing.daemon["present"] is False
         assert missing.service == {"running": False, "pid": None, "version": None}
         assert missing.to_dict()["service"] == missing.service
-        assert missing.activity == {"lane": "idle", "job_id": None}
+        assert missing.activity == {"lane": "idle", "job_id": None, "watch_paused": False}
         assert not missing_db.exists()
         assert built == []
 
@@ -682,7 +682,7 @@ class _StaticIndexer:
     def __init__(self, report: SyncReport) -> None:
         self.report = report
 
-    def sync(self, roots):
+    def sync(self, roots, *, on_file=None):
         del roots
         return self.report
 
@@ -741,7 +741,7 @@ class _PausingIndexer:
         self.release = threading.Event()
         self.report = report or SyncReport(unchanged=1)
 
-    def sync(self, roots):
+    def sync(self, roots, *, on_file=None):
         del roots
         self.started.set()
         if not self.release.wait(10.0):
@@ -778,7 +778,7 @@ def test_engine_lane_busy_keyword_bypass_and_status_real_first_index(
 
         job_id = service.start_index()
         assert paused.started.wait(5.0)
-        assert service.status().activity == {"lane": "index", "job_id": job_id}
+        assert service.status().activity == {"lane": "index", "job_id": job_id, "watch_paused": False}
 
         with pytest.raises(ApiError) as raised:
             service.start_index()
@@ -801,7 +801,7 @@ def test_engine_lane_busy_keyword_bypass_and_status_real_first_index(
         paused.release.set()
         finished = _wait_job(service, job_id)
         assert finished.state == "succeeded"
-        assert service.status().activity == {"lane": "idle", "job_id": None}
+        assert service.status().activity == {"lane": "idle", "job_id": None, "watch_paused": False}
 
 
 class _PausingRealIndexer(Indexer):
@@ -914,7 +914,7 @@ def test_daemon_first_bypasses_lane_and_local_fallback_uses_use_daemon_false(
     ) as service:
         result = service.search(SearchRequest("alpha", mode="hybrid"))
         assert [hit.chunk_id for hit in result.hits] == [999]
-        assert service.status().activity == {"lane": "idle", "job_id": None}
+        assert service.status().activity == {"lane": "idle", "job_id": None, "watch_paused": False}
         assert local_calls == []
 
     with _service(
@@ -1225,7 +1225,7 @@ def test_start_index_rejects_quant_mismatch_without_opening_store(
         assert raised.value.code == "incompatible_index"
         assert opened == []
         assert built == built_after_search
-        assert service.status().activity == {"lane": "idle", "job_id": None}
+        assert service.status().activity == {"lane": "idle", "job_id": None, "watch_paused": False}
 
 
 def test_index_preflight_order(tmp_path: Path) -> None:
@@ -1570,7 +1570,6 @@ def test_search_with_spread_returns_groups(tmp_path: Path) -> None:
                     ("machine-learning", 2, True),
                     ("machine-learning", 4, False),
                     ("machine-learning", None, False),
-                    (None, None, False),
                 ]
             assert all(g["chunk_ids"] for g in payload["spread"])
 
@@ -1597,6 +1596,7 @@ def test_search_with_spread_returns_groups(tmp_path: Path) -> None:
             kind="markdown",
             module="ml",
             week=4,
+            highlights=((0, 7),),
         )
         daemon_spread_hits = [
             daemon_main_hit,
@@ -1610,6 +1610,7 @@ def test_search_with_spread_returns_groups(tmp_path: Path) -> None:
                 kind="markdown",
                 module="ml",
                 week=2,
+                highlights=((0, 7),),
             ),
         ]
 
@@ -1633,6 +1634,307 @@ def test_search_with_spread_returns_groups(tmp_path: Path) -> None:
                 {"module": "ml", "week": 2, "first": True, "chunk_ids": [102]},
                 {"module": "ml", "week": 4, "first": False, "chunk_ids": [101]},
             )
+
+
+def test_search_spread_excludes_unrelated_module_noise(tmp_path: Path) -> None:
+    docs = _root(tmp_path)
+    _write_docs(
+        docs,
+        {
+            "alpha/week1/fundamentals.md": "entropy fundamentals.\n",
+            "alpha/week2/applications.md": "entropy applications.\n",
+            "beta/week1/graphs.md": (
+                "# Graphs\n\nadjacency lists, traversal orders, topological sorting, "
+                "cycle detection, and minimum spanning tree algorithms.\n"
+            ),
+            "beta/week2/hashing.md": (
+                "# Hashing\n\nload factor, open addressing, separate chaining, "
+                "resize strategies, and tombstone reclamation details.\n"
+            ),
+            "root-notes.md": (
+                "entropy note outside modules with padding words to push it farther away.\n"
+            ),
+        },
+    )
+    config_path = _write_config(tmp_path, roots=[docs])
+    embedder = FakeEmbedder(dim=64)
+
+    with _service(config_path, tmp_path, embedder_factory=lambda _cfg: embedder) as service:
+        job = _wait_job(service, service.start_index())
+        assert job.state == "succeeded"
+
+        for mode in ("keyword", "vector", "hybrid"):
+            res = service.search(
+                SearchRequest("entropy", mode=mode, k=2, per_file=1, spread=True)
+            )
+            assert res.spread is not None
+            assert res.to_dict()["spread"] == [
+                {"module": "alpha", "week": 1, "first": True, "chunk_ids": [1]},
+                {"module": "alpha", "week": 2, "first": False, "chunk_ids": [2]},
+            ]
+
+
+def test_search_spread_empty_for_uncategorised_only_corpus(tmp_path: Path) -> None:
+    docs = _root(tmp_path)
+    _write_docs(docs, {"notes.md": "entropy note outside modules.\n"})
+    config_path = _write_config(tmp_path, roots=[docs])
+    embedder = FakeEmbedder(dim=64)
+
+    with _service(config_path, tmp_path, embedder_factory=lambda _cfg: embedder) as service:
+        job = _wait_job(service, service.start_index())
+        assert job.state == "succeeded"
+
+        res = service.search(
+            SearchRequest("entropy", mode="keyword", k=5, per_file=2, spread=True)
+        )
+        assert len(res.hits) == 1
+        assert res.spread == ()
+        assert res.to_dict()["spread"] == []
+
+
+def test_search_spread_ignores_unrelated_displayed_hits(tmp_path: Path) -> None:
+    docs = _root(tmp_path)
+    _write_docs(
+        docs,
+        {
+            "alpha/week1/fundamentals.md": "entropy fundamentals.\n",
+            "alpha/week2/applications.md": "entropy applications.\n",
+            "beta/week1/graphs.md": (
+                "# Graphs\n\nadjacency lists, traversal orders, topological sorting, "
+                "cycle detection, and minimum spanning tree algorithms.\n"
+            ),
+            "beta/week2/hashing.md": (
+                "# Hashing\n\nload factor, open addressing, separate chaining, "
+                "resize strategies, and tombstone reclamation details.\n"
+            ),
+            "root-notes.md": (
+                "entropy note outside modules with padding words to push it farther away.\n"
+            ),
+        },
+    )
+    config_path = _write_config(tmp_path, roots=[docs])
+    embedder = FakeEmbedder(dim=64)
+
+    with _service(config_path, tmp_path, embedder_factory=lambda _cfg: embedder) as service:
+        job = _wait_job(service, service.start_index())
+        assert job.state == "succeeded"
+
+        for mode in ("vector", "hybrid"):
+            res = service.search(
+                SearchRequest("entropy", mode=mode, k=4, per_file=1, spread=True)
+            )
+            # The unrelated beta module really is displayed to the user.
+            assert any(hit.module == "beta" for hit in res.hits)
+            # Yet it never earns a spread chip.
+            assert res.spread is not None
+            assert res.to_dict()["spread"] == [
+                {"module": "alpha", "week": 1, "first": True, "chunk_ids": [1]},
+                {"module": "alpha", "week": 2, "first": False, "chunk_ids": [2]},
+            ]
+
+
+def test_search_spread_drops_incidental_single_term_mentions(tmp_path: Path) -> None:
+    docs = _root(tmp_path)
+    _write_docs(
+        docs,
+        {
+            "alpha/week1/tradeoff.md": "bias variance tradeoff discussion.\n",
+            "alpha/week2/ensemble.md": "bias variance ensemble notes.\n",
+            "alpha/week3/incidental.md": "variance of the padding estimate.\n",
+            "alpha/week4/notes.md": "bias variance notes.\n",
+            "beta/week1/graphs.md": "adjacency lists and traversal orders.\n",
+            "root-notes.md": "bias variance root note.\n",
+        },
+    )
+    config_path = _write_config(tmp_path, roots=[docs])
+    embedder = FakeEmbedder(dim=64)
+
+    with _service(config_path, tmp_path, embedder_factory=lambda _cfg: embedder) as service:
+        job = _wait_job(service, service.start_index())
+        assert job.state == "succeeded"
+
+        for mode in ("keyword", "vector", "hybrid"):
+            res = service.search(
+                SearchRequest("bias variance", mode=mode, k=3, per_file=1, spread=True)
+            )
+            assert res.spread is not None
+            assert res.to_dict()["spread"] == [
+                {"module": "alpha", "week": 1, "first": True, "chunk_ids": [1]},
+                {"module": "alpha", "week": 2, "first": False, "chunk_ids": [2]},
+                {"module": "alpha", "week": 4, "first": False, "chunk_ids": [4]},
+            ]
+
+
+def test_search_spread_keeps_course_groups_when_root_file_scores_best(
+    tmp_path: Path,
+) -> None:
+    # A root-level file such as SOURCES.md matching every query term must not
+    # anchor the relevance filter and wipe out the categorised course weeks.
+    docs = _root(tmp_path)
+    _write_docs(
+        docs,
+        {
+            "SOURCES.md": "bias variance.\n",
+            "alpha/week1/estimators.md": (
+                "variance of estimators in week one lecture notes about sampling.\n"
+            ),
+            "alpha/week2/resampling.md": (
+                "variance reduction techniques for estimators and bootstrap resampling.\n"
+            ),
+            "beta/week1/graphs.md": (
+                "# Graphs\n\nadjacency lists, traversal orders, topological sorting, "
+                "cycle detection, and minimum spanning tree algorithms.\n"
+            ),
+        },
+    )
+    config_path = _write_config(tmp_path, roots=[docs])
+    embedder = FakeEmbedder(dim=64)
+
+    with _service(config_path, tmp_path, embedder_factory=lambda _cfg: embedder) as service:
+        job = _wait_job(service, service.start_index())
+        assert job.state == "succeeded"
+
+        for mode in ("keyword", "vector", "hybrid"):
+            res = service.search(
+                SearchRequest("bias variance", mode=mode, k=4, per_file=1, spread=True)
+            )
+            assert res.hits[0].module is None
+            assert res.spread is not None
+            spread = res.to_dict()["spread"]
+            assert [(g["module"], g["week"], g["first"]) for g in spread] == [
+                ("alpha", 1, True),
+                ("alpha", 2, False),
+            ], mode
+
+
+_UNRELATED_MODULES = {
+    "cooking/week1/knives.md": "pinch grip, guiding hand, and blade sharpening.\n",
+    "cooking/week2/sauces.md": "brown stock, mirepoix, and slow reduction.\n",
+    "painting/week1/colour.md": "complementary hues, warm primaries, and scrap tests.\n",
+    "fitness/week1/warmup.md": "light cardio, dynamic stretches, and hip mobility.\n",
+}
+
+
+def test_search_spread_empty_when_only_a_root_file_matches(tmp_path: Path) -> None:
+    # The topic lives only in a root-level file, so the unrelated course
+    # modules ranked below it must not become spread chips.
+    docs = _root(tmp_path)
+    _write_docs(
+        docs,
+        {"SOURCES.md": "zettelkasten archive provenance.\n", **_UNRELATED_MODULES},
+    )
+    config_path = _write_config(tmp_path, roots=[docs])
+    embedder = FakeEmbedder(dim=64)
+
+    with _service(config_path, tmp_path, embedder_factory=lambda _cfg: embedder) as service:
+        job = _wait_job(service, service.start_index())
+        assert job.state == "succeeded"
+
+        for mode in ("keyword", "vector", "hybrid"):
+            res = service.search(
+                SearchRequest("zettelkasten", mode=mode, k=4, per_file=1, spread=True)
+            )
+            assert res.hits[0].module is None, mode
+            if mode != "keyword":
+                assert any(hit.module is not None for hit in res.hits), mode
+            assert res.spread == (), mode
+
+
+def test_search_spread_ignores_stopword_matches(tmp_path: Path) -> None:
+    # "what is dijkstra" must only follow the topic-bearing term: modules that
+    # merely share "what is" earn no chip, and a later week that mentions the
+    # topic without the question words keeps its chip.
+    docs = _root(tmp_path)
+    _write_docs(
+        docs,
+        {
+            "algorithms/week3/shortest-paths.md": "what is dijkstra.\n",
+            "algorithms/week5/routing.md": "link state routing runs dijkstra on every router.\n",
+            "cooking/week1/knives.md": "what is the best grip for a paring knife.\n",
+            "painting/week2/composition.md": "what is left out matters as much as what is put in.\n",
+            "fitness/week1/warmup.md": "what is important is consistency.\n",
+            "logic/week1/tables.md": "a truth table shows what a formula is worth.\n",
+        },
+    )
+    config_path = _write_config(tmp_path, roots=[docs])
+    embedder = FakeEmbedder(dim=64)
+
+    with _service(config_path, tmp_path, embedder_factory=lambda _cfg: embedder) as service:
+        job = _wait_job(service, service.start_index())
+        assert job.state == "succeeded"
+
+        for mode in ("keyword", "vector", "hybrid"):
+            res = service.search(
+                SearchRequest("what is dijkstra", mode=mode, k=3, per_file=1, spread=True)
+            )
+            assert res.spread is not None
+            spread = res.to_dict()["spread"]
+            assert [(g["module"], g["week"], g["first"]) for g in spread] == [
+                ("algorithms", 3, True),
+                ("algorithms", 5, False),
+            ], mode
+
+
+def test_search_spread_ignores_stopword_inflated_ranks(tmp_path: Path) -> None:
+    # A module sharing only "what is" with the query ranks second in both
+    # retrievers, right behind the root-level file that holds the topic.
+    docs = _root(tmp_path)
+    _write_docs(
+        docs,
+        {
+            "SOURCES.md": "what is zettelkasten.\n",
+            "painting/week2/composition.md": "what is composition.\n",
+            **_UNRELATED_MODULES,
+        },
+    )
+    config_path = _write_config(tmp_path, roots=[docs])
+    embedder = FakeEmbedder(dim=64)
+
+    with _service(config_path, tmp_path, embedder_factory=lambda _cfg: embedder) as service:
+        job = _wait_job(service, service.start_index())
+        assert job.state == "succeeded"
+
+        for mode in ("keyword", "vector", "hybrid"):
+            res = service.search(
+                SearchRequest("what is zettelkasten", mode=mode, k=4, per_file=1, spread=True)
+            )
+            assert [(hit.module, hit.week) for hit in res.hits[:2]] == [
+                (None, None),
+                ("painting", 2),
+            ], mode
+            assert res.spread == (), mode
+
+
+def test_search_spread_candidates_request_explain_data(tmp_path: Path) -> None:
+    docs = _root(tmp_path)
+    _write_docs(docs, {"alpha/week1/fundamentals.md": "entropy fundamentals.\n"})
+    config_path = _write_config(tmp_path, roots=[docs])
+    embedder = FakeEmbedder(dim=64)
+    calls: list[dict[str, object]] = []
+
+    def local_search(query, **kwargs):
+        calls.append(kwargs)
+        return get_hits(query, **kwargs)
+
+    with _service(
+        config_path,
+        tmp_path,
+        embedder_factory=lambda _cfg: embedder,
+        local_search=local_search,
+    ) as service:
+        job = _wait_job(service, service.start_index())
+        assert job.state == "succeeded"
+
+        res = service.search(
+            SearchRequest("entropy", mode="hybrid", k=1, per_file=1, spread=True)
+        )
+        # Only the spread candidates carry explain data; the returned hits
+        # stay as requested.
+        assert [call["explain"] for call in calls] == [False, True]
+        assert "explain" not in res.to_dict()["hits"][0]
+        assert res.to_dict()["spread"] == [
+            {"module": "alpha", "week": 1, "first": True, "chunk_ids": [1]},
+        ]
 
 
 def test_hit_dto_location_windows_on_wsl(tmp_path: Path) -> None:
@@ -2241,7 +2543,9 @@ def test_start_download_job_scrubs_offline_env_keeps_last_50_lines_and_handles_f
     ):
         job_id = service.start_download()
         assert entered.wait(5.0)
-        assert service.status().activity == {"lane": "download", "job_id": job_id}
+        assert service.status().activity == {
+            "lane": "download", "job_id": job_id, "watch_paused": False,
+        }
         with pytest.raises(ApiError) as raised:
             service.start_download()
         assert _error_code(raised.value) == "busy"
@@ -2249,7 +2553,7 @@ def test_start_download_job_scrubs_offline_env_keeps_last_50_lines_and_handles_f
         failed = _wait_job(service, job_id)
         assert failed.state == "failed"
         assert "network unreachable" in (failed.error or "")
-        assert service.status().activity == {"lane": "idle", "job_id": None}
+        assert service.status().activity == {"lane": "idle", "job_id": None, "watch_paused": False}
 
 
 def test_start_download_success_resets_unavailable_model_state(tmp_path: Path) -> None:

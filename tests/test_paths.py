@@ -34,11 +34,44 @@ class PathsTests(unittest.TestCase):
         self.assertIn("AppData\\Local", str(paths.data_dir()))
 
     def test_service_file_in_state_dir(self) -> None:
-        with mock.patch.dict(os.environ, {"XDG_STATE_HOME": "/x/state"}):
+        with mock.patch.dict(os.environ, {"XDG_STATE_HOME": "/x/state"}, clear=True):
             self.assertEqual(
                 paths.service_file(platform="linux"), Path("/x/state/seekr/service.json")
             )
             self.assertEqual(paths.state_dir(platform="linux"), Path("/x/state/seekr"))
+
+    def test_explicit_state_profile_overrides_all_platforms(self) -> None:
+        with mock.patch.dict(os.environ, {"SEEKR_STATE_DIR": "/isolated/state"}):
+            for platform in ("linux", "darwin", "win32"):
+                self.assertEqual(
+                    paths.service_file(platform=platform),
+                    Path("/isolated/state/service.json").resolve(),
+                )
+
+    def test_explicit_data_profile_overrides_all_platforms(self) -> None:
+        with mock.patch.dict(os.environ, {"SEEKR_DATA_DIR": "/isolated/data"}):
+            for platform in ("linux", "darwin", "win32"):
+                self.assertEqual(
+                    paths.data_dir(platform=platform),
+                    Path("/isolated/data").resolve(),
+                )
+            self.assertEqual(
+                config.default_db_path(),
+                Path("/isolated/data").resolve() / "index.db",
+            )
+
+    def test_empty_seekr_data_dir_is_ignored(self) -> None:
+        with mock.patch.dict(
+            os.environ, {"SEEKR_DATA_DIR": "", "XDG_DATA_HOME": "/x/data"}
+        ):
+            self.assertEqual(paths.data_dir(platform="linux"), Path("/x/data/seekr"))
+
+    def test_seekr_data_dir_expands_user(self) -> None:
+        with mock.patch.dict(os.environ, {"SEEKR_DATA_DIR": "~/seekr-data"}):
+            self.assertEqual(
+                paths.data_dir(platform="darwin"),
+                Path("~/seekr-data").expanduser().resolve(),
+            )
 
     def test_windows_dirs_are_local_not_roaming(self) -> None:
         def fake_folder(csidl: str) -> str:
@@ -62,6 +95,7 @@ class PathsTests(unittest.TestCase):
 
     def test_darwin_dirs_under_library(self) -> None:
         with (
+            mock.patch.dict(os.environ, {}, clear=True),
             mock.patch("pathlib.Path.home", return_value=Path("/Users/u")),
             mock.patch("os.path.expanduser", lambda p: p.replace("~", "/Users/u", 1)),
         ):

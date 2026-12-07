@@ -100,6 +100,44 @@ def stored_dim(cfg: Config) -> int | None:
     return dim if dim > 0 else None
 
 
+# Native extension modules that the prewarm, index and request threads would
+# otherwise import for the first time while other threads are being created.
+NATIVE_PRELOAD_MODULES = (
+    "numpy",
+    "onnxruntime",
+    "tokenizers",
+    "sqlite_vec",
+    "pymupdf",
+    "docx",
+    "pptx",
+    "tree_sitter_language_pack",
+)
+
+
+def preload_native_modules(modules: tuple[str, ...] = NATIVE_PRELOAD_MODULES) -> None:
+    """Import native libraries on the calling thread before other threads start.
+
+    On Windows, loading a DLL holds the process loader lock, which every new
+    thread must take before it runs. The frozen sidecar deadlocked when the
+    prewarm thread was loading numpy's DLL (with its bundled OpenBLAS) while
+    the HTTP server was starting a request thread: the load never finished,
+    the new thread never ran, and every request hung. Loading these modules
+    first, before any other thread exists, removes that race (~200 ms).
+    """
+    import importlib
+
+    for name in modules:
+        try:
+            importlib.import_module(name)
+        except Exception as exc:  # noqa: BLE001 - preloading must never block startup
+            # A missing or broken optional library fails later, where it is
+            # used and reported properly; preloading is only an optimisation.
+            log_event(
+                _LOGGER, logging.DEBUG, "service.preload_failed",
+                module=name, error=type(exc).__name__,
+            )
+
+
 def start_prewarm(embedder: Embedder, stop_event: threading.Event) -> threading.Thread:
     """Load the model on a daemon thread so the first query is warm."""
 
@@ -193,6 +231,10 @@ class SeekrService:
         self._watch_lock: Any | None = None
         self._watch_index: Any | None = None
         self._watch_stale = False
+        self._watch_control = threading.RLock()
+        self._watch_user_paused = False
+        self._watch_pause_depth = 0
+        self._watch_release_depth = 0
 
     # -- public lifecycle --------------------------------------------------
 
@@ -233,6 +275,9 @@ class SeekrService:
                 self._emit("existing", existing)
             raise ServiceAlreadyRunning(existing.port, existing)
         self._lifetime_lock = lifetime_lock
+        # Before the HTTP, watcher, prewarm and index threads start (Windows
+        # loader-lock deadlock; see preload_native_modules).
+        preload_native_modules()
         try:
             info = self._bind_and_publish(service_file)
         except BaseException:
@@ -291,6 +336,8 @@ class SeekrService:
             service_identity={"pid": os.getpid(), "version": __version__},
             on_roots_changed=self._roots_changed,
             reindex_runner=self._run_paused,
+            watch_control=self.set_watch_paused,
+            watch_paused=lambda: self._watch_user_paused,
         )
         token = secrets.token_urlsafe(32)
         self._server = create_server(self._web, port=self._port, token=token)
@@ -341,6 +388,11 @@ class SeekrService:
                 log_event(
                     _LOGGER, logging.WARNING, "service.initial_sync_skipped", code=exc.code
                 )
+        elif cfg is not None and self._model_dir is not None:
+            # A bundled model needs no download even on an empty first-run
+            # profile. Publish real readiness/failure through the existing
+            # local-only model-check job, not a fabricated status flag.
+            self.backend.start_model_check()
         if self._watch_stdin:
             threading.Thread(
                 target=self._wait_for_stdin_eof,
@@ -380,6 +432,25 @@ class SeekrService:
 
     def _embedder_for(self, cfg: Config) -> Embedder:
         """Return the one warm embedder per model, shared by every lane user."""
+        if self._model_dir is not None:
+            manifest = self._model_dir / "seekr-model.json"
+            if manifest.exists():
+                from .offline import ModelUnavailableError
+
+                try:
+                    identity = json.loads(manifest.read_text(encoding="utf-8"))
+                except (OSError, ValueError) as exc:
+                    raise ModelUnavailableError("the bundled model manifest is unreadable") from exc
+                if (
+                    not isinstance(identity, dict)
+                    or identity.get("format") != 1
+                    or identity.get("model") != cfg.embed_model
+                    or identity.get("backend") != cfg.embed_backend
+                ):
+                    raise ModelUnavailableError(
+                        "the shared config's embedding model/backend does not match the bundled "
+                        "model; use the matching CLI service or change config before using this bundle"
+                    )
         with self._cfg_lock:
             embedder = self._embedders.get(cfg.embed_model)
             if embedder is None:
@@ -401,13 +472,29 @@ class SeekrService:
         watcher = self._watcher
         if watcher is not None:
             try:
-                watcher.set_roots(list(cfg.roots) if cfg is not None else [])
+                watcher.set_roots(
+                    list(cfg.roots) if cfg is not None else [],
+                    poll_interval=cfg.poll_interval_seconds if cfg is not None else None,
+                )
             except Exception as exc:  # noqa: BLE001 - the config change stands
                 log_event(
                     _LOGGER, logging.WARNING, "service.watch_roots_failed", error=str(exc)
                 )
 
     # -- pausing for a rebuild ---------------------------------------------
+
+    def set_watch_paused(self, paused: bool) -> None:
+        """User intent survives temporary, nested reindex pauses."""
+        with self._watch_control:
+            self._watch_user_paused = paused
+            self._apply_watch_pause()
+
+    def _apply_watch_pause(self) -> None:
+        if self._watcher is not None:
+            if self._watch_user_paused or self._watch_pause_depth:
+                self._watcher.pause()
+            else:
+                self._watcher.resume()
 
     @contextmanager
     def paused(self, *, lane_held: bool = False) -> Iterator[None]:
@@ -427,9 +514,9 @@ class SeekrService:
         their bounded wait).  None sees a half-swapped index.  ``lane_held`` is for callers already holding the lane (a
         reindex job).
         """
-        watcher = self._watcher
-        if watcher is not None:
-            watcher.pause()
+        with self._watch_control:
+            self._watch_pause_depth += 1
+            self._apply_watch_pause()
         try:
             if lane_held:
                 with self._watch_store_released():
@@ -438,17 +525,22 @@ class SeekrService:
                 with self.backend.lane("index"), self._watch_store_released():
                     yield
         finally:
-            if watcher is not None:
-                watcher.resume()
+            with self._watch_control:
+                self._watch_pause_depth -= 1
+                self._apply_watch_pause()
 
     @contextmanager
     def _watch_store_released(self) -> Iterator[None]:
         # Engine lane held by the caller.
-        self._close_watch_store()
+        if self._watch_release_depth == 0:
+            self._close_watch_store()
+        self._watch_release_depth += 1
         try:
             yield
         finally:
-            self._reopen_watch_store()
+            self._watch_release_depth -= 1
+            if self._watch_release_depth == 0:
+                self._reopen_watch_store()
 
     def _reopen_watch_store(self) -> None:
         try:

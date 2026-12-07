@@ -314,6 +314,34 @@ class PdfExtractionTests(_TemporaryDirectoryTestCase):
         self.assertEqual(len(result.warnings), 1)
         self.assertIn("page 2", result.warnings[0])
 
+    def test_pdf_page_read_error_preserves_surrounding_pages(self) -> None:
+        path = self._make_pdf("broken-page.pdf", [None] * 3)
+        first, third = self._words("alpha", 25), self._words("gamma", 25)
+        error_type = getattr(getattr(_fitz, "mupdf", None), "FzErrorFormat", RuntimeError)
+        error = error_type("bad stream")
+        with mock.patch.object(
+            _fitz.Page, "get_text", side_effect=[first, error, third]
+        ):
+            result = extract(path, "pdf")
+
+        self.assertEqual(
+            [(unit.locator, unit.loc_start, unit.text) for unit in result.units],
+            [("p.1", 1.0, first), ("p.3", 3.0, third)],
+        )
+        self.assertEqual(result.warnings, [f"page 2 could not be read: {error}"])
+
+    def test_pdf_without_units_summarizes_page_read_errors(self) -> None:
+        path = self._make_pdf("unreadable.pdf", [None, None])
+        for last_page, failures in [(RuntimeError("bad stream"), 2), ("", 1)]:
+            with (
+                self.subTest(failures=failures),
+                mock.patch.object(
+                    _fitz.Page, "get_text", side_effect=[RuntimeError("bad stream"), last_page]
+                ),
+                self.assertRaisesRegex(ExtractionError, rf"{failures} page read error"),
+            ):
+                extract(path, "pdf")
+
     def test_pdf_sparse_page_threshold_is_twenty_words(self) -> None:
         path = self._make_pdf(
             "threshold.pdf",
