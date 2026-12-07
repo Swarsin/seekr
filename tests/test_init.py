@@ -610,6 +610,82 @@ class InitCliTests(unittest.TestCase):
         self.assertFalse((self.xdg_data / "seekr" / "demo-course").exists())
         self.assertFalse((self.xdg_config / "seekr" / "config.toml").exists())
 
+    def _make_model_dir(self, name: str = "local-model") -> Path:
+        model_dir = self.base / name
+        (model_dir / "onnx").mkdir(parents=True)
+        (model_dir / "config.json").write_text("{}", encoding="utf-8")
+        (model_dir / "onnx" / "model.onnx").write_bytes(b"onnx")
+        return model_dir
+
+    def test_init_model_dir_without_no_download_skips_pull(self) -> None:
+        from seekr.cli import app
+
+        notes = self._make_notes()
+        model_dir = self._make_model_dir()
+
+        with (
+            mock.patch.dict(os.environ, self._env(), clear=True),
+            mock.patch("seekr.cli_init.subprocess.run") as mock_run,
+            mock.patch(
+                "seekr.cli_index._build_embedder",
+                side_effect=lambda _cfg: FakeEmbedder(dim=8),
+            ),
+        ):
+            result = self._runner().invoke(
+                app, ["init", str(notes), "--yes", "--model-dir", str(model_dir)]
+            )
+
+        self.assertEqual(result.exit_code, 0, result.output)
+        mock_run.assert_not_called()
+        cfg = load_config(self.xdg_config / "seekr" / "config.toml")
+        self.assertEqual(cfg.embed_model, str(model_dir.resolve()))
+
+    def test_init_force_model_dir_updates_embed_model(self) -> None:
+        from seekr.cli import app
+
+        new_notes = self._make_notes("new_notes")
+        model_dir = self._make_model_dir()
+        cfg_path = self.xdg_config / "seekr" / "config.toml"
+        cfg_path.parent.mkdir(parents=True, exist_ok=True)
+        cfg_path.write_text(
+            (
+                "# Keep this comment\n"
+                'embed_model = "old-model"  # inline comment\n'
+                "poll_interval_seconds = 30\n"
+                f"roots = [{json.dumps(str(new_notes))}]\n"
+            ),
+            encoding="utf-8",
+        )
+
+        with (
+            mock.patch.dict(os.environ, self._env(), clear=True),
+            mock.patch(
+                "seekr.cli_index._build_embedder",
+                side_effect=lambda _cfg: FakeEmbedder(dim=8),
+            ),
+        ):
+            result = self._runner().invoke(
+                app,
+                [
+                    "init",
+                    str(new_notes),
+                    "--force",
+                    "--yes",
+                    "--no-download",
+                    "--model-dir",
+                    str(model_dir),
+                ],
+            )
+
+        self.assertEqual(result.exit_code, 0, result.output)
+        text = cfg_path.read_text(encoding="utf-8")
+        self.assertIn("# Keep this comment", text)
+        self.assertIn("poll_interval_seconds = 30", text)
+        self.assertIn("# inline comment", text)
+        cfg = load_config(cfg_path)
+        self.assertEqual(cfg.embed_model, str(model_dir.resolve()))
+        self.assertEqual(cfg.roots, (new_notes.resolve(),))
+
 
 class ConfigEnvPrefixTests(unittest.TestCase):
     def test_posix_shells_get_a_quoted_assignment(self) -> None:

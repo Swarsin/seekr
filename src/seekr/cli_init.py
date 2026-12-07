@@ -3,10 +3,13 @@
 from __future__ import annotations
 
 import os
+import re
 import shlex
 import shutil
+import stat as stat_module
 import subprocess
 import sys
+import tomllib
 from pathlib import Path
 from typing import NoReturn
 
@@ -58,6 +61,57 @@ def _render_config(
     if embed_model is not None:
         text += f"embed_model = {web_config.toml_string(os.fspath(embed_model))}\n"
     return text
+
+
+_EMBED_MODEL_LINE = re.compile(
+    r"(?m)^(?P<indent>[ \t]*)embed_model[ \t]*=[ \t]*"
+    r"(?P<value>\"(?:[^\"\\]|\\.)*\"|'[^']*'|[^#\r\n]*)"
+    r"(?P<trailing>[ \t]*(?:#[^\r\n]*)?)(?P<eol>\r?)$"
+)
+
+
+def _set_embed_model(config_path: Path, embed_model: Path) -> None:
+    """Update ``embed_model`` in an existing config, preserving other bytes."""
+    encoded = web_config.toml_string(os.fspath(embed_model))
+    try:
+        text = config_path.read_text(encoding="utf-8")
+    except OSError as exc:
+        raise ConfigError(f"cannot read config file {config_path}: {exc}") from exc
+
+    def replace_line(match: re.Match[str]) -> str:
+        return (
+            f"{match.group('indent')}embed_model = {encoded}"
+            f"{match.group('trailing')}{match.group('eol')}"
+        )
+
+    updated, count = _EMBED_MODEL_LINE.subn(replace_line, text, count=1)
+    if count == 0:
+        if updated and not updated.endswith("\n"):
+            updated += "\n"
+        updated += f"embed_model = {encoded}\n"
+
+    try:
+        parsed = tomllib.loads(updated)
+    except tomllib.TOMLDecodeError as exc:
+        raise ConfigError(
+            f"cannot update embed_model in {config_path}: {exc}"
+        ) from exc
+    if parsed.get("embed_model") != os.fspath(embed_model):
+        raise ConfigError(
+            f"cannot update embed_model in {config_path}; remove any duplicate "
+            "or multiline embed_model entry and retry"
+        )
+
+    try:
+        mode = stat_module.S_IMODE(config_path.stat().st_mode)
+    except OSError:
+        mode = None
+    setup_flow.write_config(config_path, updated, force=True)
+    if mode is not None:
+        try:
+            os.chmod(config_path, mode)
+        except OSError:
+            pass
 
 
 def _validate_directory(raw_path: Path | str) -> Path:
@@ -249,7 +303,7 @@ def _run_demo(
                 force=False,
             )
             typer.echo(f"Config written to {cfg_path}")
-            if not no_download:
+            if not no_download and model_dir is None:
                 _pull_models(yes=yes)
             active_cfg = config.load_config(cfg_path)
         except (ConfigError, FileExistsError, OSError) as exc:
@@ -271,7 +325,7 @@ def _run_demo(
             force=True,
         )
         typer.echo(f"Demo config written to {demo_toml}")
-        if not no_download:
+        if not no_download and model_dir is None:
             _pull_models(yes=yes, config_path=demo_toml)
         active_cfg = config.load_config(demo_toml)
     except (ConfigError, FileExistsError, OSError) as exc:
@@ -354,6 +408,8 @@ def init(
     try:
         if cfg_path.is_file():
             setup_flow.replace_roots(cfg_path, resolved_roots)
+            if model_dir_flag is not None:
+                _set_embed_model(cfg_path, model_dir_flag)
         else:
             setup_flow.write_config(
                 cfg_path,
@@ -366,7 +422,7 @@ def init(
 
     typer.echo(f"Config written to {cfg_path}")
 
-    if not no_download_flag:
+    if not no_download_flag and model_dir_flag is None:
         _pull_models(yes=yes_flag)
 
     try:
