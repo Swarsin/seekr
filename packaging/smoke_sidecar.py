@@ -18,6 +18,17 @@ import time
 import urllib.request
 from pathlib import Path
 
+# Real documents in the packaged demo course, each with a keyword found in that
+# file and no other file of its kind. A keyword hit restricted to the kind
+# proves the frozen extractor (PyMuPDF, python-docx, python-pptx) read its text.
+EXTRACTION_CHECKS = (
+    ("pdf", "induction", "4CCS1LGC-logic/week2/structural-induction-and-soundness.pdf"),
+    ("pdf", "partitioned", "data-structures/week3/hashing-in-graph-algorithms.pdf"),
+    ("pdf", "boosting", "machine-learning/week4/ensemble-methods-handout.pdf"),
+    ("word", "subproof", "4CCS1LGC-logic/week2/natural-deduction-worksheet.docx"),
+    ("slides", "dijkstra", "data-structures/week3/shortest-paths-dijkstra-slides.pptx"),
+)
+
 
 def smoke(bundle: Path) -> None:
     from seekr import __version__
@@ -82,10 +93,24 @@ def smoke(bundle: Path) -> None:
                 if time.monotonic() > deadline:
                     raise RuntimeError("index timed out")
                 time.sleep(0.1)
-            if job["state"] != "succeeded":
-                raise RuntimeError("frozen index failed")
+            report = job.get("report") or {}
+            if job["state"] != "succeeded" or report.get("error_total"):
+                failed = ", ".join(e.get("path", "?") for e in report.get("errors", []))
+                raise RuntimeError(f"frozen index failed ({job['state']}): {failed or job.get('error')}")
+            if request("/api/status")["index"].get("last_error_count"):
+                raise RuntimeError("frozen index recorded extraction errors")
             if not request("/api/search", {"query": "bias variance"})["hits"]:
                 raise RuntimeError("frozen search returned no hits")
+            for kind, keyword, relative in EXTRACTION_CHECKS:
+                expected = (course / relative).resolve()
+                hits = request("/api/search", {"query": keyword, "kind": kind,
+                                               "mode": "keyword", "k": 5})["hits"]
+                if not hits or Path(hits[0]["path"]).resolve() != expected:
+                    found = [Path(hit["path"]).name for hit in hits]
+                    raise RuntimeError(
+                        f"frozen {kind} extraction failed for {relative}: "
+                        f"keyword {keyword!r} returned {found or 'no hits'}"
+                    )
             child.stdin.close()
             if child.wait(timeout=5) != 0:
                 raise RuntimeError("sidecar exited unsuccessfully")
@@ -101,4 +126,4 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("bundle", type=Path)
     smoke(parser.parse_args().bundle.resolve())
-    print("Frozen index/search and EOF shutdown passed")
+    print("Frozen index, search, PDF/DOCX/PPTX extraction and EOF shutdown passed")
