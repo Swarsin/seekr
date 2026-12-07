@@ -30,6 +30,9 @@ EXTRACTION_CHECKS = (
 )
 
 
+STACK_DUMP_INTERVAL_S = 10
+
+
 def smoke(bundle: Path) -> None:
     from seekr import __version__
 
@@ -49,13 +52,18 @@ def smoke(bundle: Path) -> None:
                    HF_HUB_CACHE=str(root / "hf/hub"), HF_HUB_OFFLINE="1",
                    TRANSFORMERS_OFFLINE="1", HF_DATASETS_OFFLINE="1",
                    # Frozen seekr.paths supports this private, explicit profile.
-                   SEEKR_STATE_DIR=str(root / "state"))
+                   SEEKR_STATE_DIR=str(root / "state"),
+                   # sidecar_entry.py dumps all thread stacks while this runs.
+                   SEEKR_STACK_DUMP_AFTER_S=str(STACK_DUMP_INTERVAL_S))
+        stderr_path = root / "sidecar-stderr.log"
+        stderr_file = open(stderr_path, "w", encoding="utf-8")  # noqa: SIM115 - closed below
         child = subprocess.Popen(
             [str(executable.resolve()), "service", "start", "--port", "0",
              "--handshake-stdout", "--watch-stdin", "--model-dir", str(bundle / "model")],
             env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-            stderr=subprocess.DEVNULL, text=True, encoding="utf-8",
+            stderr=stderr_file, text=True, encoding="utf-8",
         )
+        info: dict = {}
         try:
             lines: queue.Queue[str] = queue.Queue()
             reader = threading.Thread(target=lambda: lines.put(child.stdout.readline()), daemon=True)
@@ -116,10 +124,32 @@ def smoke(bundle: Path) -> None:
                 raise RuntimeError("sidecar exited unsuccessfully")
             if (root / "state/service.json").exists():
                 raise RuntimeError("sidecar left its discovery file after EOF")
+        except BaseException:
+            # Let the sidecar's next periodic stack dump land before stopping it.
+            if child.poll() is None:
+                time.sleep(STACK_DUMP_INTERVAL_S + 1)
+            _report_stderr(child, stderr_file, stderr_path, info.get("token"))
+            raise
         finally:
             if child.poll() is None:
                 child.kill()
                 child.wait(timeout=5)
+            stderr_file.close()
+
+
+def _report_stderr(child, stderr_file, stderr_path: Path, token: str | None) -> None:
+    """Print the sidecar's stderr (including any stack dumps), token removed."""
+    if child.poll() is None:
+        child.kill()
+        child.wait(timeout=5)
+    stderr_file.flush()
+    text = stderr_path.read_text(encoding="utf-8", errors="replace")
+    if token:
+        text = text.replace(token, "<token>")
+    lines = text.splitlines()
+    print(f"--- sidecar stderr ({len(lines)} lines, last 400) ---", file=sys.stderr)
+    print("\n".join(lines[-400:]), file=sys.stderr)
+    print("--- end sidecar stderr ---", file=sys.stderr, flush=True)
 
 
 if __name__ == "__main__":
