@@ -236,6 +236,41 @@ class FilterSpreadHitsTests(unittest.TestCase):
     def test_empty_candidates_return_no_spread(self) -> None:
         self.assertEqual(filter_spread_hits([], "vector"), [])
 
+    def test_uncategorised_best_score_does_not_anchor_the_margin(self) -> None:
+        # A root-level file (like SOURCES.md) scoring best must not set the
+        # relative threshold that categorised course hits are measured against.
+        root = _hit(1, None, None, score=0.10)
+        week2 = _hit(2, "ml", 2, score=0.20)
+        week3 = _hit(3, "ml", 3, score=0.205)
+        tail = _hit(4, "ds", 1, score=0.60)
+        candidates = [root, week2, week3, tail]
+        self.assertEqual(filter_spread_hits(candidates, "vector"), [week2, week3])
+        self.assertEqual(
+            [(g.module, g.week) for g in compute_spread(filter_spread_hits(candidates, "vector"))],
+            [("ml", 2), ("ml", 3)],
+        )
+
+    def test_uncategorised_terms_do_not_raise_the_lexical_bar(self) -> None:
+        # A root-level file matching every query term must not force course
+        # hits to match several terms when none of them do.
+        root = _hit(
+            1,
+            None,
+            None,
+            score=0.032,
+            snippet="bias variance",
+            highlights=((0, 4), (5, 13)),
+        )
+        week1 = _hit(2, "ml", 1, score=0.016, snippet="variance", highlights=((0, 8),))
+        week3 = _hit(3, "ml", 3, score=0.010, snippet="variance", highlights=((0, 8),))
+        noise = _hit(4, "logic", 1, score=0.009)
+        candidates = [root, week1, week3, noise]
+        self.assertEqual(filter_spread_hits(candidates, "hybrid"), [week1, week3])
+
+    def test_only_uncategorised_candidates_return_no_spread(self) -> None:
+        candidates = [_hit(1, None, None, score=0.1), _hit(2, None, None, score=0.2)]
+        self.assertEqual(filter_spread_hits(candidates, "vector"), [])
+
 
 if __name__ == "__main__":
     unittest.main()

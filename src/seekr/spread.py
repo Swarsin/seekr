@@ -57,7 +57,14 @@ def filter_spread_hits(spread_hits: Sequence[Hit], mode: str) -> list[Hit]:
     own: such candidates must also score within the margin.  Appearing among
     the displayed top-``k`` hits never bypasses this check, so unrelated
     vector-tail hits never become spread chips.
+
+    Root-level files without a module or a week are dropped first: they never
+    form a spread group, so they must not set the best score or the lexical
+    bar that categorised course hits are measured against.
     """
+    spread_hits = [
+        hit for hit in spread_hits if hit.module is not None or hit.week is not None
+    ]
     if not spread_hits:
         return []
 

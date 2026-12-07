@@ -1765,6 +1765,48 @@ def test_search_spread_drops_incidental_single_term_mentions(tmp_path: Path) -> 
             ]
 
 
+def test_search_spread_keeps_course_groups_when_root_file_scores_best(
+    tmp_path: Path,
+) -> None:
+    # A root-level file such as SOURCES.md matching every query term must not
+    # anchor the relevance filter and wipe out the categorised course weeks.
+    docs = _root(tmp_path)
+    _write_docs(
+        docs,
+        {
+            "SOURCES.md": "bias variance.\n",
+            "alpha/week1/estimators.md": (
+                "variance of estimators in week one lecture notes about sampling.\n"
+            ),
+            "alpha/week2/resampling.md": (
+                "variance reduction techniques for estimators and bootstrap resampling.\n"
+            ),
+            "beta/week1/graphs.md": (
+                "# Graphs\n\nadjacency lists, traversal orders, topological sorting, "
+                "cycle detection, and minimum spanning tree algorithms.\n"
+            ),
+        },
+    )
+    config_path = _write_config(tmp_path, roots=[docs])
+    embedder = FakeEmbedder(dim=64)
+
+    with _service(config_path, tmp_path, embedder_factory=lambda _cfg: embedder) as service:
+        job = _wait_job(service, service.start_index())
+        assert job.state == "succeeded"
+
+        for mode in ("keyword", "vector", "hybrid"):
+            res = service.search(
+                SearchRequest("bias variance", mode=mode, k=4, per_file=1, spread=True)
+            )
+            assert res.hits[0].module is None
+            assert res.spread is not None
+            spread = res.to_dict()["spread"]
+            assert [(g["module"], g["week"], g["first"]) for g in spread] == [
+                ("alpha", 1, True),
+                ("alpha", 2, False),
+            ], mode
+
+
 def test_hit_dto_location_windows_on_wsl(tmp_path: Path) -> None:
     config_path = _write_config(tmp_path)
     hits = [
