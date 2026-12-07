@@ -24,11 +24,16 @@ jobs:
     defaults:
       run:
         shell: bash
-    env:
-      HF_HOME: ${{ runner.temp }}/seekr-hf
-      SEEKR_CONFIG: ${{ runner.temp }}/seekr-config.toml
-      SEEKR_STATE_DIR: ${{ runner.temp }}/seekr-state
     steps:
+      # The runner context is not available in job-level env, so derive
+      # these from RUNNER_TEMP for every later step.
+      - name: Isolate seekr's model cache, config and state
+        run: |
+          {
+            echo "HF_HOME=$RUNNER_TEMP/seekr-hf"
+            echo "SEEKR_CONFIG=$RUNNER_TEMP/seekr-config.toml"
+            echo "SEEKR_STATE_DIR=$RUNNER_TEMP/seekr-state"
+          } >> "$GITHUB_ENV"
       - uses: actions/checkout@v7
       - if: runner.os != 'macOS'
         uses: actions/setup-python@v7
