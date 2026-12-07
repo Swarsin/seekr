@@ -10,13 +10,19 @@ from .models import Hit
 
 __all__ = [
     "SPREAD_CANDIDATES",
+    "SPREAD_RELATIVE_MARGIN",
     "SpreadGroup",
     "compute_spread",
+    "filter_spread_hits",
     "format_spread",
     "spread_to_dict",
 ]
 
 SPREAD_CANDIDATES = 30
+
+# Spread candidates must score within this fraction of the best candidate
+# score (in the search mode's ranking direction) to count as relevant.
+SPREAD_RELATIVE_MARGIN = 0.2
 
 
 @dataclass(frozen=True)
@@ -29,8 +35,45 @@ class SpreadGroup:
     chunk_ids: tuple[int, ...]
 
 
+def filter_spread_hits(
+    hits: Sequence[Hit],
+    spread_hits: Sequence[Hit],
+    mode: str,
+) -> list[Hit]:
+    """Keep the spread candidates that are genuinely relevant to the query.
+
+    A candidate survives when it appears among the returned *hits*, lexically
+    matches a query term (non-empty ``highlights``), or scores within
+    ``SPREAD_RELATIVE_MARGIN`` of the best candidate score for *mode*.
+    ``keyword`` and ``vector`` rank lower scores first, ``hybrid`` ranks higher
+    scores first.
+    """
+    if not spread_hits:
+        return []
+
+    shown = {int(hit.chunk_id) for hit in hits}
+    lower_is_better = mode in ("keyword", "vector")
+    scores = [float(hit.score) for hit in spread_hits]
+    best = min(scores) if lower_is_better else max(scores)
+    tolerance = SPREAD_RELATIVE_MARGIN * abs(best)
+
+    kept: list[Hit] = []
+    for hit in spread_hits:
+        score = float(hit.score)
+        within = score <= best + tolerance if lower_is_better else score >= best - tolerance
+        if int(hit.chunk_id) in shown or hit.highlights or within:
+            kept.append(hit)
+    return kept
+
+
 def compute_spread(hits: Sequence[Hit]) -> list[SpreadGroup]:
-    """Group *hits* by ``(module, week)`` and mark the earliest week per module."""
+    """Group *hits* by ``(module, week)`` and mark the earliest week per module.
+
+    Root-level files without a module or a week never form a group: next to
+    categorised course hits they would only add a meaningless ``other: other``
+    row, and when no categorised hit exists there is no course spread to
+    summarise.
+    """
     if not hits:
         return []
 
@@ -39,6 +82,8 @@ def compute_spread(hits: Sequence[Hit]) -> list[SpreadGroup]:
     min_week: dict[str, int] = {}
 
     for hit in hits:
+        if hit.module is None and hit.week is None:
+            continue
         key = (hit.module, hit.week)
         chunk_id = int(hit.chunk_id)
         if key not in grouped:

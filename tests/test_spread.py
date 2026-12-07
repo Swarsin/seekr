@@ -7,30 +7,43 @@ import unittest
 from seekr.models import Hit
 from seekr.spread import (
     SPREAD_CANDIDATES,
+    SPREAD_RELATIVE_MARGIN,
     SpreadGroup,
     compute_spread,
+    filter_spread_hits,
     format_spread,
     spread_to_dict,
 )
 
 
-def _hit(chunk_id: int, module: str | None, week: int | None) -> Hit:
+def _hit(
+    chunk_id: int,
+    module: str | None,
+    week: int | None,
+    *,
+    score: float | None = None,
+    highlights: tuple[tuple[int, int], ...] = (),
+) -> Hit:
     return Hit(
         chunk_id=chunk_id,
         path=f"/course/{module or 'root'}/{week or 'other'}/{chunk_id}.md",
         locator="L1",
         loc_start=1.0,
         snippet="topic match",
-        score=1.0 / max(1, chunk_id),
+        score=1.0 / max(1, chunk_id) if score is None else score,
         kind="markdown",
         module=module,
         week=week,
+        highlights=highlights,
     )
 
 
 class SpreadTests(unittest.TestCase):
     def test_spread_candidates_constant(self) -> None:
         self.assertEqual(SPREAD_CANDIDATES, 30)
+
+    def test_relative_margin_constant(self) -> None:
+        self.assertEqual(SPREAD_RELATIVE_MARGIN, 0.2)
 
     def test_groups_ordered_with_first_marked(self) -> None:
         hits = [
@@ -48,14 +61,12 @@ class SpreadTests(unittest.TestCase):
                 ("ml", 2, True),
                 ("ml", 4, False),
                 ("ml", None, False),
-                (None, None, False),
             ],
         )
         self.assertEqual(groups[0].chunk_ids, (3,))
         self.assertEqual(groups[1].chunk_ids, (2,))
         self.assertEqual(groups[2].chunk_ids, (1,))
         self.assertEqual(groups[3].chunk_ids, (5,))
-        self.assertEqual(groups[4].chunk_ids, (4,))
 
     def test_deduplicates_chunk_ids_and_orders_modules_case_insensitively(self) -> None:
         hits = [
@@ -101,11 +112,94 @@ class SpreadTests(unittest.TestCase):
         formatted = format_spread(groups)
         expected = (
             "Appears in: 4CCS1ML: Week 1 (first)\n"
-            "Appears in: machine learning: Week 2 (first) · Week 4 · other\n"
-            "Appears in: other: other"
+            "Appears in: machine learning: Week 2 (first) · Week 4 · other"
         )
         self.assertEqual(formatted, expected)
         self.assertIn("machine learning: Week 2 (first) · Week 4", formatted)
+        self.assertNotIn("other: other", formatted)
+
+
+class UncategorisedSpreadTests(unittest.TestCase):
+    def test_root_hits_are_omitted_when_categorised_hits_exist(self) -> None:
+        hits = [
+            _hit(1, "ml", 4),
+            _hit(2, "ds", 1),
+            _hit(3, None, None),
+            _hit(4, None, None),
+        ]
+        groups = compute_spread(hits)
+        self.assertEqual(
+            [(g.module, g.week, g.first) for g in groups],
+            [("ds", 1, True), ("ml", 4, True)],
+        )
+        self.assertEqual(groups[0].chunk_ids, (2,))
+        self.assertEqual(groups[1].chunk_ids, (1,))
+
+    def test_only_root_hits_return_no_spread(self) -> None:
+        groups = compute_spread([_hit(1, None, None), _hit(2, None, None)])
+        self.assertEqual(groups, [])
+        self.assertEqual(format_spread(groups), "")
+
+    def test_format_never_emits_other_other(self) -> None:
+        groups = compute_spread([_hit(1, "machine-learning", 2), _hit(2, None, None)])
+        formatted = format_spread(groups)
+        self.assertEqual(formatted, "Appears in: machine learning: Week 2 (first)")
+        self.assertNotIn("other: other", formatted)
+
+    def test_week_only_and_module_only_groups_survive(self) -> None:
+        groups = compute_spread([_hit(1, None, 2), _hit(2, "ml", None), _hit(3, None, None)])
+        self.assertEqual(
+            [(g.module, g.week, g.first) for g in groups],
+            [("ml", None, False), (None, 2, False)],
+        )
+
+
+class FilterSpreadHitsTests(unittest.TestCase):
+    def test_keeps_candidates_shown_in_returned_hits(self) -> None:
+        shown = [_hit(1, "ml", 2, score=0.20), _hit(9, "ds", 1, score=0.95)]
+        candidates = [shown[0], shown[1], _hit(7, "logic", 1, score=0.95)]
+        self.assertEqual(filter_spread_hits(shown, candidates, "vector"), shown)
+
+    def test_keeps_lexical_matches_beyond_the_score_threshold(self) -> None:
+        displayed = [_hit(1, "ml", 2, score=0.20)]
+        lexical = _hit(7, "ml", 4, score=0.90, highlights=((0, 6),))
+        candidates = [displayed[0], lexical]
+        self.assertEqual(filter_spread_hits(displayed, candidates, "vector"), candidates)
+
+    def test_vector_tail_beyond_relative_margin_is_dropped(self) -> None:
+        displayed = [_hit(1, "ml", 2, score=0.20)]
+        near = _hit(2, "ml", 3, score=0.23)
+        noise = _hit(3, "ds", 1, score=0.50)
+        candidates = [displayed[0], near, noise]
+        self.assertEqual(filter_spread_hits(displayed, candidates, "vector"), [displayed[0], near])
+
+    def test_keyword_bm25_ranks_lower_is_better(self) -> None:
+        displayed = [_hit(1, "ml", 2, score=-4.0)]
+        near = _hit(2, "ml", 3, score=-3.5)
+        weak = _hit(3, "ds", 1, score=-1.0)
+        candidates = [displayed[0], near, weak]
+        self.assertEqual(filter_spread_hits(displayed, candidates, "keyword"), [displayed[0], near])
+
+    def test_hybrid_rrf_ranks_higher_is_better(self) -> None:
+        displayed = [_hit(1, "ml", 2, score=0.032)]
+        near = _hit(2, "ml", 3, score=0.027)
+        far = _hit(3, "ds", 1, score=0.010)
+        candidates = [displayed[0], near, far]
+        self.assertEqual(filter_spread_hits(displayed, candidates, "hybrid"), [displayed[0], near])
+
+    def test_multi_week_lexical_appearances_survive(self) -> None:
+        displayed = [_hit(1, "ml", 2, score=0.032)]
+        week1 = _hit(2, "ml", 1, score=0.010, highlights=((0, 6),))
+        week3 = _hit(3, "ml", 3, score=0.010, highlights=((0, 6),))
+        noise = _hit(4, "logic", 1, score=0.010)
+        candidates = [displayed[0], week1, week3, noise]
+        self.assertEqual(
+            filter_spread_hits(displayed, candidates, "hybrid"),
+            [displayed[0], week1, week3],
+        )
+
+    def test_empty_candidates_return_no_spread(self) -> None:
+        self.assertEqual(filter_spread_hits([_hit(1, "ml", 2)], [], "vector"), [])
 
 
 if __name__ == "__main__":

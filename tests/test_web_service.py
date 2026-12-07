@@ -1570,7 +1570,6 @@ def test_search_with_spread_returns_groups(tmp_path: Path) -> None:
                     ("machine-learning", 2, True),
                     ("machine-learning", 4, False),
                     ("machine-learning", None, False),
-                    (None, None, False),
                 ]
             assert all(g["chunk_ids"] for g in payload["spread"])
 
@@ -1633,6 +1632,62 @@ def test_search_with_spread_returns_groups(tmp_path: Path) -> None:
                 {"module": "ml", "week": 2, "first": True, "chunk_ids": [102]},
                 {"module": "ml", "week": 4, "first": False, "chunk_ids": [101]},
             )
+
+
+def test_search_spread_excludes_unrelated_module_noise(tmp_path: Path) -> None:
+    docs = _root(tmp_path)
+    _write_docs(
+        docs,
+        {
+            "alpha/week1/fundamentals.md": "entropy fundamentals.\n",
+            "alpha/week2/applications.md": "entropy applications.\n",
+            "beta/week1/graphs.md": (
+                "# Graphs\n\nadjacency lists, traversal orders, topological sorting, "
+                "cycle detection, and minimum spanning tree algorithms.\n"
+            ),
+            "beta/week2/hashing.md": (
+                "# Hashing\n\nload factor, open addressing, separate chaining, "
+                "resize strategies, and tombstone reclamation details.\n"
+            ),
+            "root-notes.md": (
+                "entropy note outside modules with padding words to push it farther away.\n"
+            ),
+        },
+    )
+    config_path = _write_config(tmp_path, roots=[docs])
+    embedder = FakeEmbedder(dim=64)
+
+    with _service(config_path, tmp_path, embedder_factory=lambda _cfg: embedder) as service:
+        job = _wait_job(service, service.start_index())
+        assert job.state == "succeeded"
+
+        for mode in ("keyword", "vector", "hybrid"):
+            res = service.search(
+                SearchRequest("entropy", mode=mode, k=2, per_file=1, spread=True)
+            )
+            assert res.spread is not None
+            assert res.to_dict()["spread"] == [
+                {"module": "alpha", "week": 1, "first": True, "chunk_ids": [1]},
+                {"module": "alpha", "week": 2, "first": False, "chunk_ids": [2]},
+            ]
+
+
+def test_search_spread_empty_for_uncategorised_only_corpus(tmp_path: Path) -> None:
+    docs = _root(tmp_path)
+    _write_docs(docs, {"notes.md": "entropy note outside modules.\n"})
+    config_path = _write_config(tmp_path, roots=[docs])
+    embedder = FakeEmbedder(dim=64)
+
+    with _service(config_path, tmp_path, embedder_factory=lambda _cfg: embedder) as service:
+        job = _wait_job(service, service.start_index())
+        assert job.state == "succeeded"
+
+        res = service.search(
+            SearchRequest("entropy", mode="keyword", k=5, per_file=2, spread=True)
+        )
+        assert len(res.hits) == 1
+        assert res.spread == ()
+        assert res.to_dict()["spread"] == []
 
 
 def test_hit_dto_location_windows_on_wsl(tmp_path: Path) -> None:
