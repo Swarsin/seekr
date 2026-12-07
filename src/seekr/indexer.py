@@ -244,6 +244,99 @@ def is_ignored(path: Path, root: Path | None, globs: Sequence[str]) -> bool:
     return _is_ignored_compiled(path, root, exact_parts, glob_patterns)
 
 
+@dataclass(frozen=True)
+class _GitIgnoreRule:
+    pattern: str
+    negated: bool
+    directory_only: bool
+    anchored: bool
+
+
+def _load_gitignore_rules(root: Path) -> tuple[_GitIgnoreRule, ...]:
+    """Read simple ``.gitignore`` rules for a git-backed root.
+
+    Only a root that contains both ``.git`` and ``.gitignore`` is considered.
+    Unreadable files and malformed lines are ignored rather than failing a
+    sync.
+    """
+    marker = root / ".git"
+    ignore_file = root / ".gitignore"
+    try:
+        if not marker.exists() or not ignore_file.is_file():
+            return ()
+        text = ignore_file.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return ()
+
+    rules: list[_GitIgnoreRule] = []
+    for raw_line in text.splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#"):
+            continue
+        negated = line.startswith("!")
+        if negated:
+            line = line[1:].strip()
+        if not line:
+            continue
+        directory_only = line.endswith("/")
+        if directory_only:
+            line = line.rstrip("/")
+        anchored = line.startswith("/") or "/" in line
+        line = line.lstrip("/")
+        if not line:
+            continue
+        rules.append(
+            _GitIgnoreRule(
+                pattern=line,
+                negated=negated,
+                directory_only=directory_only,
+                anchored=anchored,
+            )
+        )
+    return tuple(rules)
+
+
+def _gitignore_rule_matches(
+    rule: _GitIgnoreRule, relative: PurePosixPath, is_dir: bool
+) -> bool:
+    if rule.directory_only and not is_dir:
+        return False
+    if rule.anchored:
+        return fnmatch.fnmatchcase(relative.as_posix(), rule.pattern)
+    return fnmatch.fnmatchcase(relative.name, rule.pattern)
+
+
+def _is_gitignored(
+    path: Path, root: Path, rules: tuple[_GitIgnoreRule, ...]
+) -> bool:
+    """Return whether *path* is excluded by the root's ``.gitignore`` rules.
+
+    A matching directory rule excludes every file below it.  Negation follows
+    the usual last-match-wins order for a path; a file cannot be re-included
+    when one of its parent directories is still ignored.
+    """
+    if not rules:
+        return False
+    try:
+        relative = Path(path).relative_to(root)
+    except ValueError:
+        return False
+    parts = relative.parts
+    if not parts:
+        return False
+
+    for index in range(1, len(parts) + 1):
+        candidate = PurePosixPath(*parts[:index])
+        is_dir = index < len(parts)
+        ignored = False
+        for rule in rules:
+            if _gitignore_rule_matches(rule, candidate, is_dir):
+                ignored = not rule.negated
+        if ignored:
+            return True
+    return False
+
+
 class Indexer:
     """Synchronise files into a Store without re-embedding unchanged text."""
 
@@ -477,10 +570,14 @@ class Indexer:
                 docs_cache = None
 
         files, walk_ok = self._walk_root(root, report)
+        gitignore_rules = _load_gitignore_rules(root)
         pending: list[_PreparedFile] = []
         pending_chunks = 0
 
         for file_path in files:
+            if _is_gitignored(file_path, root, gitignore_rules):
+                report.skipped += 1
+                continue
             if self._is_ignored(file_path, root):
                 report.skipped += 1
                 continue
