@@ -1686,3 +1686,122 @@ select:disabled {
 #pin-list { padding: 0; list-style: none; }
 #pin-list li { display: flex; flex-wrap: wrap; gap: var(--space-2); align-items: center; }
 #pin-list .pin-query { overflow-wrap: anywhere; }
+
+/* Material type badge on result cards. */
+.hit-material {
+  color: var(--ink);
+  background: var(--caution-wash);
+  border-color: transparent;
+  font-weight: 600;
+}
+
+/* "Did you mean …?" suggestions above the results. */
+.did-you-mean {
+  margin: 0 0 var(--space-2);
+  font-size: var(--step--1);
+  color: var(--ink-soft);
+}
+
+.did-you-mean-label {
+  font-weight: 600;
+  color: var(--ink);
+}
+
+.did-you-mean-option {
+  font-size: inherit;
+  font-weight: 600;
+}
+
+/* Weekly topic map: a collapsed strip of clickable key terms. */
+.topics-panel {
+  margin-block: var(--space-2) var(--space-3);
+  border-top: 1px solid var(--rule);
+}
+
+.topics-summary {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-2);
+  list-style: none;
+  padding: var(--space-2) 0;
+  font-size: var(--step--1);
+  font-weight: 600;
+  color: var(--blue);
+  cursor: pointer;
+}
+
+.topics-summary::-webkit-details-marker {
+  display: none;
+}
+
+.topics-summary::before {
+  content: "";
+  width: 0.4rem;
+  height: 0.4rem;
+  border-right: 2px solid currentColor;
+  border-bottom: 2px solid currentColor;
+  transform: rotate(-45deg);
+  transition: transform 120ms ease;
+}
+
+.topics-panel[open] > .topics-summary::before {
+  transform: rotate(45deg);
+}
+
+.topics-body {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-2);
+  max-height: 16rem;
+  overflow-y: auto;
+  padding: var(--space-2) var(--space-3);
+  background: var(--paper-shade);
+  border: 1px solid var(--rule);
+  border-radius: var(--radius);
+}
+
+.topics-module-name {
+  margin: 0;
+  font-size: var(--step--1);
+  font-weight: 650;
+  color: var(--ink);
+}
+
+.topics-week {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-1) var(--space-2);
+}
+
+.topics-week-label {
+  min-width: 4.5rem;
+  font-size: var(--step--2);
+  font-weight: 600;
+  color: var(--ink-soft);
+}
+
+.topics-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-1);
+}
+
+.topic-chip {
+  min-height: 1.75rem;
+  padding: var(--space-1) var(--space-2);
+  border: 1px solid var(--rule-strong);
+  border-radius: var(--radius);
+  background: var(--sheet);
+  color: var(--ink);
+  font-size: var(--step--2);
+  line-height: 1.25;
+  cursor: pointer;
+}
+
+.topic-chip:hover {
+  border-color: var(--blue);
+}
+
+.quick-mode #topics-panel { display: none; }
+.quick-mode .did-you-mean { margin: var(--space-2) 0 0; }

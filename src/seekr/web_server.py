@@ -29,6 +29,8 @@ from typing import Any
 from urllib.parse import unquote_to_bytes, urlsplit
 
 from . import pathnorm
+from .course import MATERIAL_TYPES
+from .filters import normalize_material_type
 from .web_contract import (
     ASSET_ALLOWLIST,
     ASSET_MIME_TYPES,
@@ -306,6 +308,7 @@ def _validate_search(body: dict[str, Any]) -> SearchRequest:
             "spread",
             "rerank",
             "explain",
+            "material",
         },
     )
     query = _require_string(body, "query")
@@ -335,6 +338,7 @@ def _validate_search(body: dict[str, Any]) -> SearchRequest:
     explain = _optional_bool(body, "explain", default=False)
     if rerank and mode == "keyword":
         raise _invalid("rerank is not available for keyword mode", field="rerank")
+    material = _optional_material(body)
     return SearchRequest(
         query=query,
         mode=mode,  # type: ignore[arg-type]
@@ -348,7 +352,23 @@ def _validate_search(body: dict[str, Any]) -> SearchRequest:
         spread=spread,
         rerank=rerank,
         explain=explain,
+        material=material,
     )
+
+
+def _optional_material(body: dict[str, Any]) -> str | None:
+    """Return the canonical ``material`` label, or ``None`` when absent/null."""
+    raw = _optional_string(body, "material")
+    if raw is None:
+        return None
+    try:
+        return normalize_material_type(raw)
+    except ValueError:
+        # The offending value is not echoed back to the page.
+        raise _invalid(
+            f"material must be one of {', '.join(MATERIAL_TYPES)} or null",
+            field="material",
+        ) from None
 
 
 def _validate_similar(body: dict[str, Any]) -> SimilarRequest:

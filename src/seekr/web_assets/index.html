@@ -175,6 +175,17 @@
                 <option value="date">Since a date…</option>
               </select>
             </div>
+            <div class="field">
+              <label for="filter-material">Material</label>
+              <select id="filter-material" name="material">
+                <option value="">All</option>
+                <option value="lecture">Lecture</option>
+                <option value="notes">Notes</option>
+                <option value="past_paper">Past paper</option>
+                <option value="coursework">Coursework</option>
+                <option value="lab">Lab</option>
+              </select>
+            </div>
             <div class="field" id="since-date-field" hidden>
               <label for="filter-since-date">Since date</label>
               <input id="filter-since-date" name="since_date" type="date">
@@ -198,11 +209,16 @@
         <summary>Pinned topics</summary>
         <ul id="pin-list"></ul>
       </details>
+      <details class="topics-panel" id="topics-panel">
+        <summary class="topics-summary">Topics by week</summary>
+        <div class="topics-body" id="topics-body" aria-live="polite"></div>
+      </details>
       <section class="spread-strip" id="spread-strip" aria-label="Appears in" hidden></section>
 
       <div class="results-and-preview" id="results-and-preview">
         <section class="results" id="results" aria-labelledby="results-heading" aria-busy="false">
           <h2 class="visually-hidden" id="results-heading">Results</h2>
+          <p class="did-you-mean" id="did-you-mean" hidden></p>
           <div class="results-state" id="results-state"></div>
           <p class="results-meta" id="results-meta" hidden></p>
           <ol class="hit-list" id="hit-list" hidden></ol>

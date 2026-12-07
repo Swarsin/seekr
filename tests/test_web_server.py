@@ -822,7 +822,7 @@ def test_search_full_filters_and_empty_hits() -> None:
             body=json.dumps(payload).encode(),
         )
         assert response.status == 200
-        assert response.json() == {"hits": [], "took_ms": 0.25}
+        assert response.json() == {"hits": [], "took_ms": 0.25, "did_you_mean": []}
         assert backend.calls[-1][1]["request"] == SearchRequest(
             query="needle",
             mode="keyword",
@@ -2373,6 +2373,7 @@ def test_hit_dto_has_labels() -> None:
         "highlights": [],
         "location": "",
         "posix_location": "",
+        "material_type": None,
     }
 
     backend = FakeWebBackend(search_result=SearchResult(hits=(hit,), took_ms=1.0))
@@ -2407,6 +2408,7 @@ def test_search_with_spread_returns_groups() -> None:
     assert with_spread.to_dict() == {
         "hits": [],
         "took_ms": 1.2,
+        "did_you_mean": [],
         "spread": [
             {"module": "machine-learning", "week": 2, "first": True, "chunk_ids": [2]},
             {"module": "machine-learning", "week": 4, "first": False, "chunk_ids": [1]},
