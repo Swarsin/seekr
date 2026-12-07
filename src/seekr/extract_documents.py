@@ -716,10 +716,19 @@ def extract_org(path: Path) -> ExtractionResult:
 
 _RAPIDOCR_MODULE = "rapidocr_onnxruntime"
 _TESSERACT_TIMEOUT_SECONDS = 120.0
+_TESSERACT_PROBE_TIMEOUT_SECONDS = 10.0
+# ``tesseract stdin stdout`` without ``-l`` reads English language data.
+_TESSERACT_LANGUAGE = "eng"
 
 
 class OcrError(RuntimeError):
     """Raised when a local OCR engine fails to recognize a page image."""
+
+
+def _no_window_kwargs() -> dict[str, Any]:
+    if sys.platform == "win32":
+        return {"creationflags": getattr(subprocess, "CREATE_NO_WINDOW", 0)}
+    return {}
 
 
 class TesseractOcr:
@@ -733,10 +742,42 @@ class TesseractOcr:
         self.executable = executable
         self.timeout = timeout
 
+    def verify(self) -> None:
+        """Run ``tesseract --list-langs`` offline and check English data exists.
+
+        Raises :class:`OcrError` when the executable cannot run, exits with an
+        error, or has no ``eng`` language data (which recognition relies on).
+        """
+        try:
+            completed = subprocess.run(
+                [self.executable, "--list-langs"],
+                capture_output=True,
+                timeout=_TESSERACT_PROBE_TIMEOUT_SECONDS,
+                check=False,
+                **_no_window_kwargs(),
+            )
+        except subprocess.TimeoutExpired as exc:
+            raise OcrError(
+                f"tesseract --list-langs timed out after {_TESSERACT_PROBE_TIMEOUT_SECONDS:g}s"
+            ) from exc
+        except OSError as exc:
+            raise OcrError(f"cannot run tesseract: {exc}") from exc
+        stdout = completed.stdout.decode("utf-8", errors="replace")
+        stderr = completed.stderr.decode("utf-8", errors="replace")
+        if completed.returncode != 0:
+            detail = stderr.strip() or stdout.strip()
+            raise OcrError(
+                detail or f"tesseract --list-langs exited with status {completed.returncode}"
+            )
+        # Older releases print the list on stderr; the first line is a header.
+        languages = {line.strip() for line in (stdout + "\n" + stderr).splitlines()}
+        if _TESSERACT_LANGUAGE not in languages:
+            raise OcrError(
+                f"tesseract has no {_TESSERACT_LANGUAGE!r} language data; install the "
+                f"{_TESSERACT_LANGUAGE} traineddata (for example tesseract-ocr-eng)"
+            )
+
     def recognize(self, image: bytes) -> str:
-        kwargs: dict[str, Any] = {}
-        if sys.platform == "win32":
-            kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
         try:
             completed = subprocess.run(
                 [self.executable, "stdin", "stdout"],
@@ -744,7 +785,7 @@ class TesseractOcr:
                 capture_output=True,
                 timeout=self.timeout,
                 check=False,
-                **kwargs,
+                **_no_window_kwargs(),
             )
         except subprocess.TimeoutExpired as exc:
             raise OcrError(f"tesseract timed out after {self.timeout:g}s") from exc
@@ -809,11 +850,17 @@ class OcrProbe:
 
 
 def load_ocr_backend(name: str, location: str) -> RapidOcr | TesseractOcr:
-    """Instantiate the installed backend *name* found at *location*."""
+    """Instantiate and check the installed backend *name* found at *location*.
+
+    tesseract is verified offline with ``--list-langs``; an engine that cannot
+    actually run raises, exactly as it would during indexing.
+    """
     if name == "rapidocr":
         return RapidOcr()
     if name == "tesseract":
-        return TesseractOcr(location)
+        backend = TesseractOcr(location)
+        backend.verify()
+        return backend
     raise ValueError(f"unknown OCR backend {name!r}")
 
 

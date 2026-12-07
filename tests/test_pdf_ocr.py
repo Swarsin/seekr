@@ -64,6 +64,30 @@ def _no_backend(_mode: str) -> None:
     return None
 
 
+_LANGS_OK = subprocess.CompletedProcess(
+    args=[],
+    returncode=0,
+    stdout=b'List of available languages in "/usr/share/tessdata/" (2):\neng\nosd\n',
+    stderr=b"",
+)
+
+
+def _fake_tesseract_run(langs: subprocess.CompletedProcess | BaseException = _LANGS_OK,
+                        ocr_stdout: bytes = b"hello scanned page\n"):
+    """Return a ``subprocess.run`` stand-in for a local tesseract executable."""
+
+    def run(argv, *args, **kwargs):
+        if "--list-langs" in argv:
+            if isinstance(langs, BaseException):
+                raise langs
+            return langs
+        return subprocess.CompletedProcess(
+            args=argv, returncode=0, stdout=ocr_stdout, stderr=b""
+        )
+
+    return run
+
+
 # -- configuration --------------------------------------------------------
 
 
@@ -281,13 +305,10 @@ def test_resolve_backend_returns_none_when_nothing_is_installed() -> None:
 
 
 def test_tesseract_backend_pipes_image_through_local_executable() -> None:
-    completed = subprocess.CompletedProcess(
-        args=[], returncode=0, stdout=b"hello scanned page\n", stderr=b""
-    )
     with (
         mock.patch.object(extract_documents.shutil, "which", return_value="/bin/tesseract"),
         mock.patch.object(
-            extract_documents.subprocess, "run", return_value=completed
+            extract_documents.subprocess, "run", side_effect=_fake_tesseract_run()
         ) as run,
     ):
         backend = extract_documents.resolve_ocr_backend("tesseract")
@@ -342,6 +363,9 @@ def test_auto_prefers_rapidocr_and_falls_back_to_tesseract() -> None:
     with (
         mock.patch.object(extract_documents.importlib.util, "find_spec", return_value=None),
         mock.patch.object(extract_documents.shutil, "which", return_value="/bin/tesseract"),
+        mock.patch.object(
+            extract_documents.subprocess, "run", side_effect=_fake_tesseract_run()
+        ),
     ):
         backend = extract_documents.resolve_ocr_backend("auto")
 
@@ -387,7 +411,10 @@ def test_indexer_emits_one_missing_backend_summary_per_sync(tmp_path: Path) -> N
     summaries = _ocr_summaries(report)
     assert len(summaries) == 1
     assert "3 PDF page(s)" in summaries[0]
-    assert _ocr_summaries(again) == []
+    # No second missing-backend summary; the PDFs indexed without OCR now
+    # get the reindex hint instead.
+    assert [m for m in _ocr_summaries(again) if "PDF page(s)" in m] == []
+    assert len(_reindex_hints(again)) == 1
     resolver.assert_called_once_with("auto")
 
 
@@ -424,7 +451,11 @@ def test_indexer_with_ocr_off_never_resolves_a_backend(tmp_path: Path) -> None:
 # -- doctor ---------------------------------------------------------------
 
 
-def _doctor_ocr_check(cfg: Config, backends: dict[str, str | None]):
+def _doctor_ocr_check(
+    cfg: Config,
+    backends: dict[str, str | None],
+    langs: subprocess.CompletedProcess | BaseException = _LANGS_OK,
+):
     probes = DoctorProbes(
         model_cached=lambda _asset: True,
         grammars_missing=list,
@@ -433,7 +464,10 @@ def _doctor_ocr_check(cfg: Config, backends: dict[str, str | None]):
         daemon_state=lambda: "stopped",
         ocr_backends=lambda: dict(backends),
     )
-    report = run_doctor(cfg=cfg, probes=probes)
+    with mock.patch.object(
+        extract_documents.subprocess, "run", side_effect=_fake_tesseract_run(langs)
+    ):
+        report = run_doctor(cfg=cfg, probes=probes)
     checks = {check.name: check for check in report.checks}
     return checks["OCR"]
 
@@ -559,14 +593,28 @@ class _FakePixmap:
         return _PNG_SIGNATURE + b"pixels"
 
 
+def _rendered_side(longest_points: float, kwargs: dict) -> float:
+    """Pixels on the longest side for one ``get_pixmap`` call's arguments."""
+    if kwargs.get("matrix") is not None:
+        matrix = kwargs["matrix"]
+        return longest_points * max(abs(matrix.a), abs(matrix.d))
+    return longest_points * kwargs["dpi"] / 72
+
+
 class _FakePage:
     def __init__(self, width: float, height: float) -> None:
         self.rect = types.SimpleNamespace(width=width, height=height)
-        self.dpi: list[int] = []
+        self.dpi: list[int | None] = []
+        self.calls: list[dict] = []
 
-    def get_pixmap(self, *, dpi: int) -> _FakePixmap:
-        self.dpi.append(dpi)
+    def get_pixmap(self, **kwargs) -> _FakePixmap:
+        self.calls.append(kwargs)
+        self.dpi.append(kwargs.get("dpi"))
         return _FakePixmap()
+
+    def rendered_side(self) -> float:
+        longest = max(self.rect.width, self.rect.height)
+        return _rendered_side(longest, self.calls[-1])
 
 
 @pytest.mark.parametrize(
@@ -590,10 +638,21 @@ def test_pathological_giant_page_is_capped_with_a_warning(tmp_path: Path) -> Non
 
     PdfOcr("auto", backend=FakeOcr()).recognize(page, notes=notes)
 
-    assert len(page.dpi) == 1
-    assert page.dpi[0] < 200
-    assert 14400 * page.dpi[0] / 72 <= 10_000
+    assert len(page.calls) == 1
+    assert 9_000 < page.rendered_side() <= 10_000
     assert len(notes) == 1 and "DPI" in notes[0]
+
+
+@pytest.mark.parametrize("side", [1_000_000.0, 72_000_000.0])
+def test_cap_holds_even_below_one_dpi(side: float) -> None:
+    page = _FakePage(side, side / 2)
+    notes: list[str] = []
+
+    PdfOcr("auto", backend=FakeOcr()).recognize(page, notes=notes)
+
+    assert len(page.calls) == 1
+    assert 0 < page.rendered_side() <= 10_000
+    assert len(notes) == 1
 
 
 def test_giant_page_warning_reaches_extraction_warnings(tmp_path: Path) -> None:
@@ -604,17 +663,24 @@ def test_giant_page_warning_reaches_extraction_warnings(tmp_path: Path) -> None:
         document.save(path)
     finally:
         document.close()
-    real_get_pixmap = pymupdf.Page.get_pixmap
-    rendered: list[int] = []
+    rendered: list[tuple[int, int]] = []
 
     def spy_get_pixmap(page, *args, **kwargs):
-        rendered.append(kwargs["dpi"])
-        return real_get_pixmap(page, *args, **kwargs)
+        # Measure the pixmap the real renderer would allocate, without
+        # allocating it.
+        matrix = kwargs.get("matrix")
+        if matrix is None:
+            zoom = kwargs["dpi"] / 72
+            matrix = pymupdf.Matrix(zoom, zoom)
+        box = (page.rect * matrix).irect
+        rendered.append((box.width, box.height))
+        return _FakePixmap()
 
     with mock.patch.object(pymupdf.Page, "get_pixmap", spy_get_pixmap):
         result = extract(path, "pdf", ocr=PdfOcr("auto", backend=FakeOcr()))
 
-    assert rendered and rendered[0] < 200
+    assert len(rendered) == 1
+    assert 9_000 < max(rendered[0]) <= 10_000
     assert any("page 1" in w and "DPI" in w for w in result.warnings)
 
 
@@ -767,3 +833,150 @@ def test_ocr_state_is_not_recorded_while_a_root_is_offline(tmp_path: Path) -> No
     assert partial.errors
     assert _reindex_hints(partial) == []
     assert len(_reindex_hints(later)) == 1
+
+
+# -- tesseract readiness ----------------------------------------------------
+
+
+def test_tesseract_loader_verifies_execution_and_language_data() -> None:
+    with mock.patch.object(
+        extract_documents.subprocess, "run", side_effect=_fake_tesseract_run()
+    ) as run:
+        backend = extract_documents.load_ocr_backend("tesseract", "/bin/tesseract")
+
+    assert backend.name == "tesseract"
+    argv = run.call_args.args[0]
+    assert argv == ["/bin/tesseract", "--list-langs"]
+    assert 0 < run.call_args.kwargs["timeout"] <= 30
+
+
+def test_tesseract_loader_accepts_language_list_on_stderr() -> None:
+    old_style = subprocess.CompletedProcess(
+        args=[], returncode=0, stdout=b"",
+        stderr=b"List of available languages (1):\neng\n",
+    )
+    with mock.patch.object(
+        extract_documents.subprocess, "run", side_effect=_fake_tesseract_run(old_style)
+    ):
+        assert extract_documents.load_ocr_backend("tesseract", "/bin/tesseract")
+
+
+@pytest.mark.parametrize(
+    ("langs", "message"),
+    [
+        (subprocess.CompletedProcess(args=[], returncode=1, stdout=b"",
+                                     stderr=b"Error opening data file"),
+         "Error opening data file"),
+        (subprocess.CompletedProcess(args=[], returncode=0,
+                                     stdout=b"List of available languages (1):\nosd\n",
+                                     stderr=b""),
+         "eng"),
+        (subprocess.CompletedProcess(args=[], returncode=0,
+                                     stdout=b"List of available languages (0):\n",
+                                     stderr=b""),
+         "eng"),
+        (OSError("exec format error"), "exec format error"),
+        (subprocess.TimeoutExpired(cmd="tesseract", timeout=10), "timed out"),
+    ],
+    ids=["nonzero-exit", "no-eng", "no-languages", "cannot-exec", "timeout"],
+)
+def test_tesseract_loader_rejects_unusable_installs(
+    langs: subprocess.CompletedProcess | BaseException, message: str
+) -> None:
+    with (
+        mock.patch.object(
+            extract_documents.subprocess, "run", side_effect=_fake_tesseract_run(langs)
+        ),
+        pytest.raises(extract_documents.OcrError, match=message),
+    ):
+        extract_documents.load_ocr_backend("tesseract", "/bin/tesseract")
+
+
+def test_resolve_raises_when_tesseract_has_no_language_data() -> None:
+    no_eng = subprocess.CompletedProcess(
+        args=[], returncode=0, stdout=b"List of available languages (0):\n", stderr=b""
+    )
+    with (
+        mock.patch.object(extract_documents.importlib.util, "find_spec", return_value=None),
+        mock.patch.object(extract_documents.shutil, "which", return_value="/bin/tesseract"),
+        mock.patch.object(
+            extract_documents.subprocess, "run", side_effect=_fake_tesseract_run(no_eng)
+        ),
+        pytest.raises(extract_documents.OcrError, match="eng"),
+    ):
+        extract_documents.resolve_ocr_backend("auto")
+
+
+def test_doctor_reports_tesseract_without_language_data_as_not_ready() -> None:
+    no_eng = subprocess.CompletedProcess(
+        args=[], returncode=0, stdout=b"List of available languages (1):\nosd\n", stderr=b""
+    )
+    check = _doctor_ocr_check(
+        Config(ocr_mode="tesseract"), {"rapidocr": None, "tesseract": "/usr/bin/tesseract"},
+        langs=no_eng,
+    )
+
+    assert not check.ok
+    assert "tesseract is installed but failed to load" in check.detail
+    assert "eng" in check.detail
+
+
+def test_doctor_reports_tesseract_that_cannot_run_as_not_ready() -> None:
+    check = _doctor_ocr_check(
+        Config(ocr_mode="auto"), {"rapidocr": None, "tesseract": "/usr/bin/tesseract"},
+        langs=OSError("permission denied"),
+    )
+
+    assert not check.ok
+    assert "permission denied" in check.detail
+
+
+# -- pdf_ocr_mode bookkeeping -----------------------------------------------
+
+
+def test_partial_single_path_sync_does_not_record_ocr_state(tmp_path: Path) -> None:
+    indexer, store, root = _indexer(tmp_path, ocr_mode="auto")
+    pdf = _make_pdf(root / "scan.pdf", [None, _words("alpha", 25)])
+
+    with mock.patch.object(
+        extract_documents, "resolve_ocr_backend", return_value=FakeOcr()
+    ):
+        report = indexer.sync([pdf])
+
+    assert report.added == 1
+    assert store.meta.get("pdf_ocr_mode") is None
+
+
+def test_full_sync_with_working_backend_records_ocr_state(tmp_path: Path) -> None:
+    indexer, store, root = _indexer(tmp_path, ocr_mode="auto")
+    _make_pdf(root / "scan.pdf", [None, _words("alpha", 25)])
+
+    with mock.patch.object(
+        extract_documents, "resolve_ocr_backend", return_value=FakeOcr()
+    ):
+        indexer.sync([root])
+
+    assert store.meta.get("pdf_ocr_mode") == "auto"
+
+
+def test_sync_without_ocr_backend_keeps_reindex_hint_accurate(tmp_path: Path) -> None:
+    indexer, store, root = _indexer(tmp_path, ocr_mode="auto")
+    _make_pdf(root / "scan.pdf", [None, _words("alpha", 25)])
+
+    with mock.patch.object(
+        extract_documents, "resolve_ocr_backend", side_effect=_no_backend
+    ):
+        first = indexer.sync([root])
+    assert _ocr_summaries(first)
+    assert store.meta.get("pdf_ocr_mode") is None
+
+    # The user installs a backend; the PDF indexed without OCR is unchanged.
+    installed = Indexer(store, RecordingEmbedder(), indexer.cfg)
+    with mock.patch.object(
+        extract_documents, "resolve_ocr_backend", return_value=FakeOcr()
+    ):
+        later = installed.sync([root])
+
+    assert later.unchanged == 1
+    assert len(_reindex_hints(later)) == 1
+    assert store.meta.get("pdf_ocr_mode") is None

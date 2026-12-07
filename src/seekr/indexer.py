@@ -177,7 +177,8 @@ def _is_within(path: Path, root: Path) -> bool:
 # sync that keeps writing other documents, an earlier file's window can expire.
 _LAST_WRITE_META = "last_document_write_ns"
 # The ocr_mode PDFs in this index were last fully extracted with.  Absent
-# means they were indexed before OCR existed, i.e. with OCR off.
+# means some may have been indexed without OCR (before it was enabled, or
+# while no OCR backend was available).
 _PDF_OCR_META = "pdf_ocr_mode"
 _RACY_WINDOW_NS = 2_000_000_000
 
@@ -394,16 +395,34 @@ class Indexer:
         if kind == "pdf":
             self._unchanged_pdfs += 1
 
+    def _is_full_sync(self, roots: list[Path], healthy_roots: list[Path]) -> bool:
+        """Whether this sync walked every configured root successfully.
+
+        A watcher or ``seekr index <path>`` sync of a single file or folder
+        is partial: it says nothing about PDFs elsewhere in the index.
+        """
+        healthy = set(healthy_roots)
+        if self._resolved_roots:
+            return all(root in healthy for root in self._resolved_roots)
+        return bool(roots) and len(healthy_roots) == len(roots)
+
     def _finish_pdf_ocr_state(
-        self, report: SyncReport, where: str, *, all_roots_seen: bool
+        self,
+        report: SyncReport,
+        where: str,
+        *,
+        full_sync: bool,
+        ocr_complete: bool,
     ) -> None:
         """Hint at ``seekr reindex`` when OCR is on but old PDFs were skipped.
 
         Unchanged files are never re-extracted, so PDFs indexed while OCR was
         off keep their old text after OCR is enabled.  The index remembers the
-        ocr_mode its PDFs were extracted with; a ``seekr reindex`` (a fresh
-        index) or a sync that reached every root without meeting such stale
-        PDFs records the current mode.
+        ocr_mode its PDFs were extracted with.  An enabled mode is recorded
+        only after a full sync (such as the first sync of a ``seekr reindex``)
+        that met no PDFs indexed before OCR and had a working OCR backend for
+        every page that needed one; anything less leaves the record alone so
+        the hint stays accurate once a backend is installed.
         """
         mode = self.cfg.ocr_mode
         try:
@@ -413,11 +432,16 @@ class Indexer:
                 count = self._unchanged_pdfs
                 message = (
                     f'ocr_mode = "{mode}" applies only to new or changed PDFs; '
-                    f"{count} unchanged PDF(s) indexed before OCR was enabled "
-                    "were not re-read; run `seekr reindex` to OCR their scanned pages"
+                    f"{count} unchanged PDF(s) indexed without OCR were not re-read; "
+                    "run `seekr reindex` with an OCR backend installed to OCR their "
+                    "scanned pages"
                 )
                 report.warnings.append((where, message))
-            elif all_roots_seen and (stored == "off") != (mode == "off"):
+            elif (
+                full_sync
+                and (stored == "off") != (mode == "off")
+                and (mode == "off" or ocr_complete)
+            ):
                 self.store.set_meta_value(_PDF_OCR_META, mode)
         except Exception as exc:  # OCR bookkeeping must not hide the report.
             report.warnings.append(
@@ -542,7 +566,10 @@ class Indexer:
             if ocr_summary is not None:
                 report.warnings.append((str(first_root), ocr_summary))
             self._finish_pdf_ocr_state(
-                report, str(first_root), all_roots_seen=len(healthy_roots) == len(roots)
+                report,
+                str(first_root),
+                full_sync=self._is_full_sync(roots, healthy_roots),
+                ocr_complete=ocr_summary is None,
             )
             self._last_report = report
             try:

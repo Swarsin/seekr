@@ -173,10 +173,16 @@ class PdfOcr:
             if backend is None:
                 self._pages_without_backend += 1
                 return None
-            dpi, note = _ocr_dpi(page)
+            zoom, note = _ocr_zoom(page)
             if note is not None and notes is not None:
                 notes.append(note)
-            pixmap = page.get_pixmap(dpi=dpi)
+            if zoom is None:
+                pixmap = page.get_pixmap(dpi=_OCR_DPI)
+            else:
+                # An exact scale, not an integer DPI: even 1 DPI would exceed
+                # the cap on a page longer than 10,000 inches.
+                matrix = _load_pymupdf().Matrix(zoom, zoom)
+                pixmap = page.get_pixmap(matrix=matrix)
             image = pixmap.tobytes("png")
             return backend.recognize(image)
 
@@ -200,20 +206,25 @@ class PdfOcr:
         )
 
 
-def _ocr_dpi(page: Any) -> tuple[int, str | None]:
-    """Return the render DPI for *page* and a note when it had to be lowered."""
+def _ocr_zoom(page: Any) -> tuple[float | None, str | None]:
+    """Return ``(None, None)`` to render *page* at 200 DPI, else a capped scale.
+
+    The capped scale keeps the longest rendered side within
+    ``_OCR_MAX_PIXELS_PER_SIDE`` pixels, with one pixel of headroom for the
+    renderer rounding the page box outwards; the note explains the downscale.
+    """
     try:
         width = float(page.rect.width)
         height = float(page.rect.height)
     except (AttributeError, TypeError, ValueError):
-        return _OCR_DPI, None
-    longest_side_points = max(width, height)
+        return None, None
+    longest_side_points = max(abs(width), abs(height))
     if longest_side_points * _OCR_DPI / 72 <= _OCR_MAX_PIXELS_PER_SIDE:
-        return _OCR_DPI, None
-    dpi = max(1, int(_OCR_MAX_PIXELS_PER_SIDE * 72 / longest_side_points))
-    return dpi, (
+        return None, None
+    zoom = (_OCR_MAX_PIXELS_PER_SIDE - 1) / longest_side_points
+    return zoom, (
         f"page is {width / 72:g} x {height / 72:g} inches, so it was rendered for OCR "
-        f"at {dpi} DPI instead of {_OCR_DPI} DPI to stay within "
+        f"at {zoom * 72:.3g} DPI instead of {_OCR_DPI} DPI to stay within "
         f"{_OCR_MAX_PIXELS_PER_SIDE} pixels per side"
     )
 
