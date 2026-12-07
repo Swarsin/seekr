@@ -30,13 +30,13 @@ jobs:
       SEEKR_CONFIG: ${{ runner.temp }}/seekr-config.toml
       SEEKR_STATE_DIR: ${{ runner.temp }}/seekr-state
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - if: runner.os != 'macOS'
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@v7
         with:
           python-version: "3.12"
       - if: runner.os == 'macOS'
-        uses: astral-sh/setup-uv@v6
+        uses: astral-sh/setup-uv@v10.4.2
       - if: runner.os == 'macOS'
         env:
           UV_PYTHON_PREFERENCE: only-managed
@@ -99,7 +99,7 @@ jobs:
           for artifact in artifacts:
               print(artifact.name, gate.check_size(artifact, 500) / 1_000_000, "MB (target <=300 MB)")
           PY
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: seekr-desktop-${{ matrix.target }}
           path: |
