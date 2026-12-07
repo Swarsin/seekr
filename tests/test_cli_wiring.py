@@ -5,10 +5,13 @@ from __future__ import annotations
 import importlib.util
 import json
 import os
+import sqlite3
 import subprocess
 import sys
 import tempfile
 import unittest
+from collections.abc import Iterator
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 from unittest import mock
@@ -19,6 +22,23 @@ ROOT = Path(__file__).resolve().parents[1]
 SRC = ROOT / "src"
 CLI_PATH = SRC / "seekr" / "cli.py"
 _HAS_TYPER = importlib.util.find_spec("typer") is not None
+
+
+def _has_fts5() -> bool:
+    conn = sqlite3.connect(":memory:")
+    try:
+        options = {row[0] for row in conn.execute("PRAGMA compile_options")}
+    finally:
+        conn.close()
+    return "ENABLE_FTS5" in options
+
+
+_HAS_REAL_INDEX = (
+    importlib.util.find_spec("numpy") is not None
+    and importlib.util.find_spec("sqlite_vec") is not None
+    and _has_fts5()
+)
+_REAL_INDEX_REASON = "numpy, sqlite-vec and FTS5 are required"
 
 COMMAND_MODULES = (
     "cli_daemon",
@@ -275,6 +295,40 @@ class _RecordingSearcher:
         return list(self.hits)
 
 
+class _RankedSearcher(_RecordingSearcher):
+    """Injected searcher that returns only the best ``k`` of its ranked hits."""
+
+    def get_hits(self, query: str, k: int = 10, **kwargs: Any) -> list[Any]:
+        super().get_hits(query, k=k, **kwargs)
+        return list(self.hits[:k])
+
+
+class _CrowdedSearcher(_RecordingSearcher):
+    """Injected searcher that caps hits per file within a bounded candidate window.
+
+    Like a real searcher it looks at a few candidates per requested hit, so
+    large files can use up a window and leave it short of ``k`` hits although
+    more files rank below; its store reports how many chunks it ranks.
+    """
+
+    def __init__(self, hits: list[Any]) -> None:
+        super().__init__(hits)
+        self.store.stats.return_value = {
+            "documents": len({hit.path for hit in hits}),
+            "chunks": len(hits),
+        }
+
+    def get_hits(self, query: str, k: int = 10, per_file: int = 2, **kwargs: Any) -> list[Any]:
+        super().get_hits(query, k=k, per_file=per_file, **kwargs)
+        per_path: dict[str, int] = {}
+        capped: list[Any] = []
+        for hit in self.hits[: 5 * k]:
+            if per_path.get(hit.path, 0) < per_file:
+                per_path[hit.path] = per_path.get(hit.path, 0) + 1
+                capped.append(hit)
+        return capped[:k]
+
+
 @unittest.skipUnless(_HAS_TYPER, "typer is not installed")
 class CliMaterialOptionTests(unittest.TestCase):
     """The ``--material`` option on ``seekr search``."""
@@ -499,6 +553,347 @@ class MaterialFilterTests(unittest.TestCase):
         self.assertEqual([Path(hit.path) for hit in filtered], [lab_a, lab_b])
         self.assertGreater(searcher.similar.call_args.kwargs["k"], 2)
 
+    def test_get_hits_widens_until_a_deep_match_is_found(self) -> None:
+        from seekr.cli_search import get_hits
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            paper = root / "exams" / "midterm.pdf"
+            hits = [
+                _hit_for(root / "lectures" / f"lecture{n}.pdf", n) for n in range(1, 301)
+            ]
+            hits.append(_hit_for(paper, 301))
+            searcher = _RankedSearcher(hits)
+
+            filtered = get_hits(
+                "gradient",
+                k=1,
+                material="past paper",
+                cfg=self._cfg(root),
+                searcher=searcher,
+                use_service=False,
+                use_daemon=False,
+            )
+
+        self.assertEqual([Path(hit.path) for hit in filtered], [paper])
+        windows = [call["k"] for call in searcher.get_hits_calls]
+        self.assertGreater(len(windows), 1)
+        self.assertEqual(windows, sorted(set(windows)))
+        self.assertGreater(windows[-1], 300)
+
+    def test_get_hits_stops_widening_once_top_k_is_filled(self) -> None:
+        from seekr.cli_search import get_hits
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            hits = [
+                _hit_for(root / "lectures" / f"lecture{n}.pdf", n) for n in range(1, 301)
+            ]
+            searcher = _RankedSearcher(hits)
+
+            filtered = get_hits(
+                "gradient",
+                k=3,
+                material="lecture",
+                cfg=self._cfg(root),
+                searcher=searcher,
+                use_service=False,
+                use_daemon=False,
+            )
+
+        self.assertEqual(filtered, hits[:3])
+        self.assertEqual(len(searcher.get_hits_calls), 1)
+
+    def test_get_hits_stops_widening_when_the_retriever_runs_out(self) -> None:
+        from seekr.cli_search import get_hits
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            hits = [
+                _hit_for(root / "lectures" / f"lecture{n}.pdf", n) for n in range(1, 41)
+            ]
+            searcher = _RankedSearcher(hits)
+
+            filtered = get_hits(
+                "gradient",
+                k=5,
+                material="lab",
+                cfg=self._cfg(root),
+                searcher=searcher,
+                use_service=False,
+                use_daemon=False,
+            )
+
+        self.assertEqual(filtered, [])
+        windows = [call["k"] for call in searcher.get_hits_calls]
+        self.assertGreater(windows[-1], len(hits))
+        self.assertTrue(all(window <= len(hits) for window in windows[:-1]), windows)
+
+    def test_get_hits_looks_past_large_files_that_crowd_the_window(self) -> None:
+        from seekr.cli_search import get_hits
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            paper = root / "exams" / "midterm.pdf"
+            hits = [
+                _hit_for(root / "lectures" / f"lecture{deck}.pdf", deck * 100 + chunk)
+                for deck in range(3)
+                for chunk in range(40)
+            ]
+            hits.append(_hit_for(paper, 999))
+            searcher = _CrowdedSearcher(hits)
+            # The first window comes back short without reaching the paper.
+            self.assertLess(len(searcher.get_hits("gradient", k=16)), 16)
+            searcher.get_hits_calls.clear()
+
+            filtered = get_hits(
+                "gradient",
+                k=1,
+                material="past paper",
+                cfg=self._cfg(root),
+                searcher=searcher,
+                use_service=False,
+                use_daemon=False,
+            )
+
+        self.assertEqual([Path(hit.path) for hit in filtered], [paper])
+
+    def test_get_hits_stops_at_the_indexed_chunk_count(self) -> None:
+        from seekr.cli_search import get_hits
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            hits = [
+                _hit_for(root / "lectures" / f"lecture{deck}.pdf", deck * 100 + chunk)
+                for deck in range(3)
+                for chunk in range(40)
+            ]
+            searcher = _CrowdedSearcher(hits)
+
+            filtered = get_hits(
+                "gradient",
+                k=1,
+                material="lab",
+                cfg=self._cfg(root),
+                searcher=searcher,
+                use_service=False,
+                use_daemon=False,
+            )
+
+        self.assertEqual(filtered, [])
+        windows = [call["k"] for call in searcher.get_hits_calls]
+        self.assertGreaterEqual(windows[-1], len(hits))
+        self.assertTrue(all(window < len(hits) for window in windows[:-1]), windows)
+
+    def test_get_similar_hits_widens_until_a_deep_match_is_found(self) -> None:
+        from seekr.cli_search import get_similar_hits
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            lab = root / "labs" / "week9.pdf"
+            hits = [
+                _hit_for(root / "lectures" / f"lecture{n}.pdf", n) for n in range(1, 101)
+            ]
+            hits.append(_hit_for(lab, 101))
+            searcher = mock.MagicMock()
+            searcher.store.get_document_vectors.return_value = ["vector"]
+            searcher.similar.side_effect = lambda vectors, k, **kwargs: list(hits[:k])
+
+            filtered = get_similar_hits(
+                str(root / "notes" / "a.md"),
+                k=1,
+                material="lab",
+                cfg=self._cfg(root),
+                searcher=searcher,
+                use_service=False,
+            )
+
+        self.assertEqual([Path(hit.path) for hit in filtered], [lab])
+        windows = [call.kwargs["k"] for call in searcher.similar.call_args_list]
+        self.assertEqual(windows, sorted(set(windows)))
+        self.assertGreater(windows[-1], 100)
+
+    def test_nested_roots_infer_from_the_longest_matching_root(self) -> None:
+        from seekr.cli_search import get_hits
+        from seekr.config import Config
+
+        with tempfile.TemporaryDirectory() as tmp:
+            outer = Path(tmp).resolve()
+            inner = outer / "exams" / "module"
+            lecture = inner / "lecture1.pdf"
+            searcher = _RecordingSearcher([_hit_for(lecture, 1)])
+            cfg = Config(roots=(outer, inner), db_path=outer / "index.db")
+
+            by_material = {
+                material: get_hits(
+                    "gradient",
+                    material=material,
+                    cfg=cfg,
+                    searcher=searcher,
+                    use_service=False,
+                    use_daemon=False,
+                )
+                for material in ("lecture", "past paper")
+            }
+
+        self.assertEqual([Path(hit.path) for hit in by_material["lecture"]], [lecture])
+        self.assertEqual(by_material["past paper"], [])
+
+
+class MaterialWireWindowTests(unittest.TestCase):
+    """Material filtering over the service and daemon wire paths."""
+
+    def setUp(self) -> None:
+        from seekr.config import Config
+        from seekr.web_contract import LIMITS
+
+        self.k_max = LIMITS["k_max"]
+        tmp = self.enterContext(tempfile.TemporaryDirectory())
+        self.root = Path(tmp).resolve()
+        self.cfg = Config(roots=(self.root,), db_path=self.root / "index.db")
+        self.paper = self.root / "exams" / "midterm.pdf"
+        self.wire_requests: list[int] = []
+
+    def _lectures(self, count: int) -> list[Any]:
+        return [
+            _hit_for(self.root / "lectures" / f"lecture{n}.pdf", n)
+            for n in range(1, count + 1)
+        ]
+
+    def _search(
+        self,
+        *,
+        wire: str,
+        wire_hits: list[Any],
+        local_hits: list[Any],
+        k: int,
+        material: str | None,
+    ) -> tuple[list[Any], _RankedSearcher]:
+        from seekr.cli_search import get_hits
+
+        def service(call: str, request: dict[str, Any], cfg: Any) -> list[Any] | None:
+            if wire != "service":
+                return None
+            self.wire_requests.append(request["k"])
+            return list(wire_hits[: request["k"]])
+
+        def daemon(cfg: Any, query: str, k: int, *args: Any, **kwargs: Any) -> list[Any] | None:
+            if wire != "daemon":
+                return None
+            self.wire_requests.append(k)
+            return list(wire_hits[:k])
+
+        local = _RankedSearcher(local_hits)
+        with (
+            mock.patch("seekr.cli_search.load_config", return_value=self.cfg),
+            mock.patch("seekr.cli_search._service_hits", side_effect=service),
+            mock.patch("seekr.cli_search._daemon_search", side_effect=daemon),
+            mock.patch("seekr.cli_search._build_searcher", return_value=local),
+            mock.patch("seekr.cli_search.lifecycle_lock"),
+        ):
+            hits = get_hits("gradient", k=k, material=material)
+        return hits, local
+
+    def test_wire_query_asks_once_for_the_widest_window(self) -> None:
+        ranked = [*self._lectures(30), _hit_for(self.paper, 31)]
+        for wire in ("service", "daemon"):
+            with self.subTest(wire=wire):
+                self.wire_requests.clear()
+                hits, local = self._search(
+                    wire=wire, wire_hits=ranked, local_hits=[], k=1, material="past paper"
+                )
+                self.assertEqual([Path(hit.path) for hit in hits], [self.paper])
+                self.assertEqual(self.wire_requests, [self.k_max])
+                self.assertEqual(local.get_hits_calls, [])
+
+    def test_empty_wire_answer_is_final(self) -> None:
+        for wire in ("service", "daemon"):
+            with self.subTest(wire=wire):
+                self.wire_requests.clear()
+                hits, local = self._search(
+                    wire=wire,
+                    wire_hits=[],
+                    local_hits=[_hit_for(self.paper, 99)],
+                    k=1,
+                    material="past paper",
+                )
+                self.assertEqual(hits, [])
+                self.assertEqual(self.wire_requests, [self.k_max])
+                self.assertEqual(local.get_hits_calls, [])
+
+    def test_short_wire_answer_without_enough_matches_searches_locally(self) -> None:
+        # A short answer is no proof that nothing ranks below it: large files
+        # can use up the candidates of the one window a wire query gets.
+        ranked = [*self._lectures(10), _hit_for(self.paper, 11)]
+        for wire in ("service", "daemon"):
+            with self.subTest(wire=wire):
+                self.wire_requests.clear()
+                hits, local = self._search(
+                    wire=wire,
+                    wire_hits=ranked[:10],
+                    local_hits=ranked,
+                    k=1,
+                    material="past paper",
+                )
+                self.assertEqual([Path(hit.path) for hit in hits], [self.paper])
+                self.assertEqual(self.wire_requests, [self.k_max])
+                self.assertEqual(len(local.get_hits_calls), 1)
+
+    def test_full_wire_window_without_enough_matches_searches_locally(self) -> None:
+        ranked = [*self._lectures(80), _hit_for(self.paper, 81)]
+        for wire in ("service", "daemon"):
+            with self.subTest(wire=wire):
+                self.wire_requests.clear()
+                hits, local = self._search(
+                    wire=wire, wire_hits=ranked, local_hits=ranked, k=1, material="past paper"
+                )
+                self.assertEqual([Path(hit.path) for hit in hits], [self.paper])
+                self.assertEqual(self.wire_requests, [self.k_max])
+                self.assertGreater(local.get_hits_calls[-1]["k"], 80)
+
+    def test_unfiltered_wire_query_keeps_its_k(self) -> None:
+        ranked = self._lectures(30)
+        for wire in ("service", "daemon"):
+            with self.subTest(wire=wire):
+                self.wire_requests.clear()
+                hits, local = self._search(
+                    wire=wire, wire_hits=ranked, local_hits=[], k=3, material=None
+                )
+                self.assertEqual(hits, ranked[:3])
+                self.assertEqual(self.wire_requests, [3])
+                self.assertEqual(local.get_hits_calls, [])
+
+    def test_similar_service_window_falls_back_to_the_local_index(self) -> None:
+        from seekr.cli_search import get_similar_hits
+
+        ranked = [*self._lectures(80), _hit_for(self.paper, 81)]
+
+        def service(call: str, request: dict[str, Any], cfg: Any) -> list[Any]:
+            self.wire_requests.append(request["k"])
+            return list(ranked[: request["k"]])
+
+        local = mock.MagicMock()
+        local.similar.side_effect = lambda vectors, k, **kwargs: list(ranked[:k])
+        with (
+            mock.patch("seekr.cli_search.load_config", return_value=self.cfg),
+            mock.patch("seekr.cli_search._service_hits", side_effect=service),
+            mock.patch("seekr.cli_search.lifecycle_lock"),
+            mock.patch(
+                "seekr.cli_search._validated_store_info",
+                return_value=(self.cfg.db_path, 8, "int8"),
+            ),
+            mock.patch("seekr.cli_search.Store"),
+            mock.patch("seekr.cli_search._vectors_for_target", return_value=["vector"]),
+            mock.patch("seekr.cli_search.Searcher", return_value=local),
+        ):
+            hits = get_similar_hits(
+                str(self.root / "notes" / "a.md"), k=1, material="past paper"
+            )
+
+        self.assertEqual([Path(hit.path) for hit in hits], [self.paper])
+        self.assertEqual(self.wire_requests, [self.k_max])
+        self.assertGreater(local.similar.call_args.kwargs["k"], 80)
+
 
 @unittest.skipUnless(_HAS_TYPER, "typer is not installed")
 class CliDidYouMeanTests(unittest.TestCase):
@@ -650,7 +1045,7 @@ class McpMaterialTests(unittest.TestCase):
 
         def fake_search(*args: Any, **kwargs: Any) -> list[Any]:
             search_calls.append(kwargs)
-            return [_hit_for("/course/lectures/lecture1.pdf", 1)]
+            return [_hit_for("/course/exams/midterm_2023.pdf", 1)]
 
         server = McpServer(search_fn=fake_search, similar_fn=lambda *a, **kw: [])
         response = self._call(
@@ -661,7 +1056,7 @@ class McpMaterialTests(unittest.TestCase):
         self.assertFalse(response["result"]["isError"], response)
         self.assertEqual(search_calls[0]["material"], "past_paper")
         payload = json.loads(response["result"]["content"][0]["text"])
-        self.assertEqual(payload[0]["material_type"], "lecture")
+        self.assertEqual(payload[0]["material_type"], "past_paper")
 
     def test_similar_tool_forwards_material(self) -> None:
         from seekr.mcp_server import McpServer
@@ -719,6 +1114,8 @@ class McpMaterialTests(unittest.TestCase):
         self.assertTrue(response["result"]["isError"], response)
         text = response["result"]["content"][0]["text"]
         self.assertIn("unknown material type 'bogus'", text)
+        for choice in _MATERIAL_CHOICES:
+            self.assertIn(choice, text)
         self.assertEqual(similar_calls, [])
 
     def test_hit_dicts_omit_material_type_when_not_inferred(self) -> None:
@@ -734,3 +1131,434 @@ class McpMaterialTests(unittest.TestCase):
         self.assertFalse(response["result"]["isError"], response)
         payload = json.loads(response["result"]["content"][0]["text"])
         self.assertNotIn("material_type", payload[0])
+
+
+# --- Material filtering against a real offline index --------------------------
+
+_QUERY = "zirconium"
+
+
+def _index_course(base: Path, root: Path) -> Path:
+    """Index ``root`` into a real SQLite index under ``base``; return its config file."""
+    from seekr.config import Config
+    from seekr.embed import FakeEmbedder
+    from seekr.indexer import Indexer
+    from seekr.store import Store
+
+    db_path = base / "index.db"
+    cfg = Config(roots=(root,), db_path=db_path, embed_model="fake")
+    store = Store(db_path, "fake", 8, vector_quant="int8")
+    try:
+        Indexer(store, FakeEmbedder(dim=8), cfg).sync([root])
+    finally:
+        store.close()
+    config = base / "config.toml"
+    config.write_text(
+        "\n".join(
+            [
+                f'roots = ["{root.as_posix()}"]',
+                f'db_path = "{db_path.as_posix()}"',
+                'embed_model = "fake"',
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    return config
+
+
+@contextmanager
+def _offline_index(config: Path) -> Iterator[None]:
+    """Answer from the local index of ``config``: no service, daemon or model."""
+    from seekr.embed import FakeEmbedder
+
+    with (
+        mock.patch.dict(os.environ, {"SEEKR_CONFIG": str(config)}),
+        mock.patch("seekr.cli_search.build_embedder", return_value=FakeEmbedder(dim=8)),
+        mock.patch("seekr.cli_search._service_hits", return_value=None),
+        mock.patch("seekr.cli_search.try_daemon_search", return_value=None),
+    ):
+        yield
+
+
+def _write_deep_ranked_course(root: Path, lecture_count: int = 20) -> tuple[list[Path], Path]:
+    """Write lectures that all outrank one past paper for ``_QUERY``.
+
+    Every lecture repeats the query word in a short text; the past paper
+    mentions it once among unrelated words, so keyword and vector retrieval
+    both rank it after every lecture.
+    """
+    lectures: list[Path] = []
+    for number in range(1, lecture_count + 1):
+        lecture = root / "lectures" / f"lecture_{number:02d}.md"
+        lecture.parent.mkdir(parents=True, exist_ok=True)
+        lecture.write_text(
+            f"{_QUERY} {_QUERY} {_QUERY} part{number:02d}\n", encoding="utf-8"
+        )
+        lectures.append(lecture)
+    paper = root / "past_papers" / "2023_exam.md"
+    paper.parent.mkdir(parents=True)
+    filler = " ".join(f"filler{index:02d}" for index in range(60))
+    paper.write_text(f"{_QUERY} {filler}\n", encoding="utf-8")
+    return lectures, paper
+
+
+def _write_crowded_course(root: Path) -> tuple[list[Path], Path]:
+    """Write three long lectures that crowd one past paper out of a small window.
+
+    Each lecture has forty sections that all outrank the past paper, and hits
+    are capped per file, so a first window is used up by three files and comes
+    back short of the hits it asked for.
+    """
+    lectures: list[Path] = []
+    for deck in range(1, 4):
+        lecture = root / "lectures" / f"lecture_{deck:02d}.md"
+        lecture.parent.mkdir(parents=True, exist_ok=True)
+        lecture.write_text(
+            "\n\n".join(
+                f"# Slide {slide}\n\n{_QUERY} {_QUERY} {_QUERY} deck{deck} slide{slide}"
+                for slide in range(40)
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        lectures.append(lecture)
+    paper = root / "past_papers" / "2023_exam.md"
+    paper.parent.mkdir(parents=True)
+    filler = " ".join(f"filler{index:02d}" for index in range(60))
+    paper.write_text(f"{_QUERY} {filler}\n", encoding="utf-8")
+    return lectures, paper
+
+
+def _invoke_search(test: unittest.TestCase, *args: str) -> Any:
+    from typer.testing import CliRunner
+
+    from seekr.cli import app
+
+    result = CliRunner().invoke(app, ["search", _QUERY, *args])
+    test.assertEqual(result.exit_code, 0, result.output)
+    return result
+
+
+def _mcp_tool_call(server: Any, tool: str, arguments: dict[str, Any]) -> dict[str, Any]:
+    response = server.handle_message(
+        {
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {"name": tool, "arguments": arguments},
+        }
+    )
+    assert response is not None
+    return response
+
+
+@unittest.skipUnless(_HAS_REAL_INDEX and _HAS_TYPER, _REAL_INDEX_REASON)
+class CliMaterialRealIndexTests(unittest.TestCase):
+    """``seekr search --material`` over a real index with unstubbed retrieval."""
+
+    def _course(self, lecture_count: int = 20) -> tuple[list[Path], Path]:
+        base = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        root = base / "course"
+        lectures, paper = _write_deep_ranked_course(root, lecture_count)
+        self.enterContext(_offline_index(_index_course(base, root)))
+        return lectures, paper
+
+    def _crowded_course(self) -> tuple[list[Path], Path]:
+        base = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        root = base / "course"
+        lectures, paper = _write_crowded_course(root)
+        self.enterContext(_offline_index(_index_course(base, root)))
+        return lectures, paper
+
+    def _unfiltered_rank(self, path: Path, mode: str) -> int:
+        from seekr.cli_search import get_hits
+
+        ranked = [hit.path for hit in get_hits(_QUERY, k=200, mode=mode)]
+        return ranked.index(str(path)) + 1
+
+    def test_text_returns_a_past_paper_ranked_below_twenty_lectures(self) -> None:
+        lectures, paper = self._course()
+        self.assertGreaterEqual(self._unfiltered_rank(paper, "hybrid"), 17)
+
+        result = _invoke_search(self, "--material", "past-paper", "-k", "1")
+        output = strip_ansi(result.output)
+
+        self.assertIn(str(paper), output)
+        self.assertIn("  material: past paper", output.splitlines())
+        for lecture in lectures:
+            self.assertNotIn(str(lecture), output)
+
+    def test_json_returns_a_past_paper_ranked_below_twenty_lectures(self) -> None:
+        _, paper = self._course()
+
+        result = _invoke_search(self, "--material", "past-paper", "-k", "1", "--json")
+        parsed = json.loads(result.stdout)
+
+        self.assertEqual([hit["path"] for hit in parsed], [str(paper)])
+        self.assertEqual(parsed[0]["material_type"], "past_paper")
+
+    def test_every_mode_returns_the_deep_ranked_past_paper(self) -> None:
+        _, paper = self._course()
+        for mode in ("hybrid", "keyword", "vector"):
+            with self.subTest(mode=mode):
+                self.assertGreaterEqual(self._unfiltered_rank(paper, mode), 17)
+
+                result = _invoke_search(
+                    self, "--material", "past-paper", "-k", "1", "--mode", mode, "--json"
+                )
+
+                self.assertEqual(
+                    [hit["path"] for hit in json.loads(result.stdout)], [str(paper)]
+                )
+
+    def test_material_lecture_returns_only_lectures(self) -> None:
+        lectures, paper = self._course()
+        lecture_paths = {str(lecture) for lecture in lectures}
+
+        text = strip_ansi(_invoke_search(self, "--material", "lecture", "-k", "3").output)
+        parsed = json.loads(
+            _invoke_search(self, "--material", "lecture", "-k", "3", "--json").stdout
+        )
+
+        self.assertNotIn(str(paper), text)
+        self.assertEqual(
+            [line for line in text.splitlines() if line.startswith("  material:")],
+            ["  material: lecture"] * 3,
+        )
+        self.assertEqual(len(parsed), 3)
+        for hit in parsed:
+            self.assertIn(hit["path"], lecture_paths)
+            self.assertEqual(hit["material_type"], "lecture")
+
+    def test_material_keeps_widening_past_the_second_window(self) -> None:
+        _, paper = self._course(lecture_count=70)
+        self.assertGreater(self._unfiltered_rank(paper, "keyword"), 64)
+
+        result = _invoke_search(
+            self, "--material", "past-paper", "-k", "1", "--mode", "keyword", "--json"
+        )
+        parsed = json.loads(result.stdout)
+
+        self.assertEqual([hit["path"] for hit in parsed], [str(paper)])
+        self.assertEqual(parsed[0]["material_type"], "past_paper")
+
+
+    def test_material_looks_past_large_files_that_crowd_the_window(self) -> None:
+        from seekr.cli_search import get_hits
+
+        _, paper = self._crowded_course()
+        for mode in ("hybrid", "keyword", "vector"):
+            with self.subTest(mode=mode):
+                # Asked for sixteen hits, the index returns fewer and no paper.
+                first_window = get_hits(_QUERY, k=16, mode=mode)
+                self.assertLess(len(first_window), 16)
+                self.assertNotIn(str(paper), [hit.path for hit in first_window])
+
+                result = _invoke_search(
+                    self, "--material", "past-paper", "-k", "1", "--mode", mode, "--json"
+                )
+                parsed = json.loads(result.stdout)
+
+                self.assertEqual([hit["path"] for hit in parsed], [str(paper)])
+                self.assertEqual(parsed[0]["material_type"], "past_paper")
+
+
+@unittest.skipUnless(_HAS_REAL_INDEX and _HAS_TYPER, _REAL_INDEX_REASON)
+class MaterialRootAwareOutputTests(unittest.TestCase):
+    """The filter and every output read material relative to the configured root."""
+
+    def setUp(self) -> None:
+        base = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        # The folder above the root is named like a material type; only names
+        # inside the root may decide what a file is.
+        root = base / "past_papers" / "my_root"
+        self.expected: dict[str, str | None] = {
+            str(root / "week1" / "lecture_01.md"): "lecture",
+            str(root / "exams" / "lecture_recap.md"): "past_paper",
+            str(root / "slides" / "week2" / "topic.md"): "lecture",
+            str(root / "week3" / "overview.md"): None,
+        }
+        for index, raw in enumerate(self.expected):
+            path = Path(raw)
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(f"{_QUERY} material{index}\n", encoding="utf-8")
+        self.enterContext(_offline_index(_index_course(base, root)))
+
+    def _cli_text(self, *args: str) -> dict[str, str | None]:
+        lines = strip_ansi(_invoke_search(self, *args).output).splitlines()
+        labels: dict[str, str | None] = {}
+        for index, line in enumerate(lines):
+            for path in self.expected:
+                if f"{path}  (" not in line:
+                    continue
+                following = lines[index + 1] if index + 1 < len(lines) else ""
+                prefix = "  material: "
+                labels[path] = (
+                    following.removeprefix(prefix).replace(" ", "_")
+                    if following.startswith(prefix)
+                    else None
+                )
+        return labels
+
+    def _cli_json(self, *args: str) -> dict[str, str | None]:
+        parsed = json.loads(_invoke_search(self, *args, "--json").stdout)
+        return {hit["path"]: hit.get("material_type") for hit in parsed}
+
+    def _mcp(self, tool: str, arguments: dict[str, Any]) -> dict[str, str | None]:
+        from seekr.mcp_server import McpServer
+
+        response = _mcp_tool_call(McpServer(), tool, arguments)
+        self.assertFalse(response["result"]["isError"], response)
+        payload = json.loads(response["result"]["content"][0]["text"])
+        return {hit["path"]: hit.get("material_type") for hit in payload}
+
+    def test_filter_and_every_output_agree_on_material(self) -> None:
+        for material in (None, "lecture", "past-paper"):
+            canonical = material.replace("-", "_") if material else None
+            expected = {
+                path: label
+                for path, label in self.expected.items()
+                if canonical is None or label == canonical
+            }
+            cli_args = () if material is None else ("--material", material)
+            mcp_args = {} if material is None else {"material": material}
+            with self.subTest(material=material):
+                self.assertEqual(self._cli_text(*cli_args), expected)
+                self.assertEqual(self._cli_json(*cli_args), expected)
+                self.assertEqual(self._mcp("search", {"query": _QUERY, **mcp_args}), expected)
+
+    def test_mcp_similar_agrees_with_the_filter(self) -> None:
+        target = next(path for path, label in self.expected.items() if label is None)
+        others = {path: label for path, label in self.expected.items() if path != target}
+
+        self.assertEqual(self._mcp("similar", {"path": target}), others)
+        for material in ("lecture", "past-paper"):
+            canonical = material.replace("-", "_")
+            with self.subTest(material=material):
+                self.assertEqual(
+                    self._mcp("similar", {"path": target, "material": material}),
+                    {path: label for path, label in others.items() if label == canonical},
+                )
+
+
+@unittest.skipUnless(_HAS_REAL_INDEX, _REAL_INDEX_REASON)
+class McpMaterialRealIndexTests(unittest.TestCase):
+    """MCP ``search`` and ``similar`` material filters through the default entry points."""
+
+    def setUp(self) -> None:
+        from seekr.mcp_server import McpServer
+
+        base = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        root = base / "course"
+        self.lectures, self.paper = _write_deep_ranked_course(root)
+        self.lecture_paths = {str(lecture) for lecture in self.lectures}
+        self.enterContext(_offline_index(_index_course(base, root)))
+        self.server = McpServer()
+
+    def _hits(self, tool: str, arguments: dict[str, Any]) -> list[dict[str, Any]]:
+        response = _mcp_tool_call(self.server, tool, arguments)
+        self.assertFalse(response["result"]["isError"], response)
+        payload = json.loads(response["result"]["content"][0]["text"])
+        self.assertIsInstance(payload, list)
+        return payload
+
+    def test_search_material_lecture_returns_only_lectures(self) -> None:
+        hits = self._hits("search", {"query": _QUERY, "material": "lecture", "k": 5})
+
+        self.assertEqual(len(hits), 5)
+        for hit in hits:
+            self.assertIn(hit["path"], self.lecture_paths)
+            self.assertEqual(hit["material_type"], "lecture")
+
+    def test_search_material_past_paper_returns_the_deep_ranked_paper(self) -> None:
+        unfiltered = self._hits("search", {"query": _QUERY, "k": 50})
+        self.assertGreaterEqual(
+            [hit["path"] for hit in unfiltered].index(str(self.paper)), 16
+        )
+
+        hits = self._hits("search", {"query": _QUERY, "material": "past-paper", "k": 1})
+
+        self.assertEqual(
+            [(hit["path"], hit["material_type"]) for hit in hits],
+            [(str(self.paper), "past_paper")],
+        )
+
+    def test_similar_material_lecture_returns_only_lectures(self) -> None:
+        target = str(self.lectures[0])
+
+        hits = self._hits("similar", {"path": target, "material": "lecture", "k": 5})
+
+        self.assertEqual(len(hits), 5)
+        for hit in hits:
+            self.assertIn(hit["path"], self.lecture_paths - {target})
+            self.assertEqual(hit["material_type"], "lecture")
+
+    def test_similar_material_past_paper_returns_the_deep_ranked_paper(self) -> None:
+        target = str(self.lectures[0])
+        unfiltered = self._hits("similar", {"path": target, "k": 50})
+        self.assertGreaterEqual(
+            [hit["path"] for hit in unfiltered].index(str(self.paper)), 16
+        )
+
+        hits = self._hits("similar", {"path": target, "material": "past-paper", "k": 1})
+
+        self.assertEqual(
+            [(hit["path"], hit["material_type"]) for hit in hits],
+            [(str(self.paper), "past_paper")],
+        )
+
+    def test_invalid_material_is_a_tool_error_listing_the_valid_values(self) -> None:
+        for tool, arguments in (
+            ("search", {"query": _QUERY}),
+            ("similar", {"path": str(self.lectures[0])}),
+        ):
+            with self.subTest(tool=tool):
+                response = _mcp_tool_call(self.server, tool, {**arguments, "material": "quiz"})
+
+                self.assertNotIn("error", response)
+                self.assertTrue(response["result"]["isError"], response)
+                text = response["result"]["content"][0]["text"]
+                self.assertIn("unknown material type 'quiz'", text)
+                for choice in _MATERIAL_CHOICES:
+                    self.assertIn(choice, text)
+
+
+@unittest.skipUnless(_HAS_REAL_INDEX, _REAL_INDEX_REASON)
+class McpMaterialCrowdedIndexTests(unittest.TestCase):
+    """MCP material filters when a few large files use up a candidate window."""
+
+    def setUp(self) -> None:
+        from seekr.mcp_server import McpServer
+
+        base = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        root = base / "course"
+        self.lectures, self.paper = _write_crowded_course(root)
+        self.enterContext(_offline_index(_index_course(base, root)))
+        self.server = McpServer()
+
+    def _hits(self, tool: str, arguments: dict[str, Any]) -> list[dict[str, Any]]:
+        response = _mcp_tool_call(self.server, tool, arguments)
+        self.assertFalse(response["result"]["isError"], response)
+        return json.loads(response["result"]["content"][0]["text"])
+
+    def test_search_returns_the_past_paper_below_the_large_lectures(self) -> None:
+        hits = self._hits("search", {"query": _QUERY, "material": "past-paper", "k": 1})
+
+        self.assertEqual(
+            [(hit["path"], hit["material_type"]) for hit in hits],
+            [(str(self.paper), "past_paper")],
+        )
+
+    def test_similar_returns_the_past_paper_below_the_large_lectures(self) -> None:
+        target = str(self.lectures[0])
+        first_window = self._hits("similar", {"path": target, "k": 16})
+        self.assertLess(len(first_window), 16)
+        self.assertNotIn(str(self.paper), [hit["path"] for hit in first_window])
+
+        hits = self._hits("similar", {"path": target, "material": "past-paper", "k": 1})
+
+        self.assertEqual(
+            [(hit["path"], hit["material_type"]) for hit in hits],
+            [(str(self.paper), "past_paper")],
+        )

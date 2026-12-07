@@ -8,13 +8,13 @@ import logging
 import os
 import sqlite3
 import sys
-from collections.abc import Callable, Iterator, Mapping
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, NoReturn, TextIO
 
 from . import __version__, pathnorm
-from .course import MATERIAL_TYPES, infer_material_type
+from .course import MATERIAL_TYPES
 from .filters import VALID_KINDS, normalize_material_type
 from .logging_config import log_event
 from .spread import SPREAD_CANDIDATES, compute_spread, spread_to_dict
@@ -218,6 +218,12 @@ def _default_similar(*args: Any, **kwargs: Any) -> list[Hit]:
     from .cli_search import get_similar_hits
 
     return get_similar_hits(*args, **kwargs)
+
+
+def _default_roots() -> Sequence[Path]:
+    from .cli_search import configured_material_roots
+
+    return configured_material_roots()
 
 
 def _optional_index(value: object, name: str) -> int | None:
@@ -579,7 +585,8 @@ def _optional_positive_int(value: object, name: str, *, default: int) -> int:
     return value
 
 
-def _hit_to_dict(hit: Any) -> dict[str, Any]:
+def _hit_to_dict(hit: Any, roots: Sequence[Path] = ()) -> dict[str, Any]:
+    """Serialise ``hit``; its material is read under the resolved ``roots``."""
     if dataclasses.is_dataclass(hit):
         data = dataclasses.asdict(hit)
     elif isinstance(hit, Mapping):
@@ -592,7 +599,9 @@ def _hit_to_dict(hit: Any) -> dict[str, Any]:
     data["highlights"] = [[int(a), int(b)] for a, b in raw_highlights]
     raw_path = data.get("path")
     if isinstance(raw_path, str) and raw_path:
-        material = infer_material_type(Path(raw_path))
+        from .cli_search import infer_hit_material_type
+
+        material = infer_hit_material_type(raw_path, roots)
         if material is not None:
             data["material_type"] = material
     return data
@@ -620,6 +629,7 @@ class McpServer:
         similar_fn: Callable[..., list[Hit]] | None = None,
         get_section_fn: Callable[..., dict[str, Any]] | None = None,
         list_modules_fn: Callable[[], dict[str, Any]] | None = None,
+        roots_fn: Callable[[], Sequence[Path]] | None = None,
         version: str = __version__,
     ) -> None:
         self._search_fn = search_fn if search_fn is not None else _default_search
@@ -630,6 +640,9 @@ class McpServer:
         self._list_modules_fn = (
             list_modules_fn if list_modules_fn is not None else read_modules
         )
+        # Resolved configured roots, read per call so hit material labels
+        # follow the same roots as the search that produced the hits.
+        self._roots_fn = roots_fn if roots_fn is not None else _default_roots
         self._version = version
 
     def handle_message(self, request: Mapping[str, Any]) -> dict[str, Any] | None:
@@ -799,7 +812,7 @@ class McpServer:
             return self._dispatch_search(arguments)
         if tool_name == "similar":
             hits = self._dispatch_similar(arguments)
-            return [_hit_to_dict(hit) for hit in hits], len(hits)
+            return self._hit_dicts(hits), len(hits)
         if tool_name == "get_section":
             return self._dispatch_get_section(arguments)
         if tool_name == "list_modules":
@@ -808,6 +821,10 @@ class McpServer:
             f"unknown tool: {tool_name!r}; expected 'search', 'similar', "
             "'get_section' or 'list_modules'"
         )
+
+    def _hit_dicts(self, hits: Sequence[Hit]) -> list[dict[str, Any]]:
+        roots = self._roots_fn() if hits else ()
+        return [_hit_to_dict(hit, roots) for hit in hits]
 
     def _dispatch_get_section(
         self, arguments: Mapping[str, Any]
@@ -878,7 +895,7 @@ class McpServer:
             path_prefix=path_prefix,
             **extra,
         )
-        hit_dicts = [_hit_to_dict(hit) for hit in hits]
+        hit_dicts = self._hit_dicts(hits)
         if not spread:
             return hit_dicts, len(hits)
 
