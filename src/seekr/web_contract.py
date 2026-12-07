@@ -22,6 +22,9 @@ __all__ = [
     "LIMITS",
     "MODEL_STATES",
     "NO_SERVICE",
+    "TOPICS_TOP_K_DEFAULT",
+    "TOPICS_TOP_K_MAX",
+    "TOPICS_TOP_K_MIN",
     "ApiError",
     "CourseModuleDTO",
     "CourseView",
@@ -34,7 +37,9 @@ __all__ = [
     "SearchResult",
     "SimilarRequest",
     "StatusView",
+    "TopicsView",
     "WebBackend",
+    "WeekTopicDTO",
 ]
 
 #: Frozen request/retention limits.  ``GET /api/session`` returns exactly these keys.
@@ -327,6 +332,41 @@ class CourseView:
         }
 
 
+TOPICS_TOP_K_MIN = 1
+TOPICS_TOP_K_MAX = 20
+TOPICS_TOP_K_DEFAULT = 8
+
+
+@dataclass(frozen=True)
+class WeekTopicDTO:
+    """One ``(module, week)`` topic summary returned by ``GET /api/topics``."""
+
+    module: str
+    week: int | None = None
+    doc_count: int = 0
+    terms: tuple[str, ...] = ()
+
+    def to_dict(self) -> dict[str, object]:
+        return {
+            "module": self.module,
+            "week": int(self.week) if self.week is not None else None,
+            "doc_count": int(self.doc_count),
+            "terms": list(self.terms),
+        }
+
+
+@dataclass(frozen=True)
+class TopicsView:
+    """Weekly topic map returned by ``GET /api/topics``."""
+
+    topics: tuple[WeekTopicDTO, ...] = ()
+
+    def to_dict(self) -> dict[str, object]:
+        return {
+            "topics": [topic.to_dict() for topic in self.topics],
+        }
+
+
 @dataclass(frozen=True)
 class PreviewView:
     """Full chunk text and metadata returned by ``GET /api/preview``."""
@@ -415,6 +455,10 @@ class WebBackend(Protocol):
 
     def course(self) -> CourseView:
         """Return course module/week/file summary from the index."""
+        ...
+
+    def topics(self, module: str | None = None, top_k: int = TOPICS_TOP_K_DEFAULT) -> TopicsView:
+        """Return weekly TF-IDF key terms grouped by ``(module, week)``."""
         ...
 
     def preview(self, chunk_id: int) -> PreviewView:

@@ -44,6 +44,9 @@ from .web_config import remove_root as config_remove_root
 from .web_contract import (
     LIMITS,
     NO_SERVICE,
+    TOPICS_TOP_K_DEFAULT,
+    TOPICS_TOP_K_MAX,
+    TOPICS_TOP_K_MIN,
     ApiError,
     CourseModuleDTO,
     CourseView,
@@ -55,6 +58,8 @@ from .web_contract import (
     SearchResult,
     SimilarRequest,
     StatusView,
+    TopicsView,
+    WeekTopicDTO,
 )
 
 if TYPE_CHECKING:
@@ -1386,6 +1391,58 @@ class WebService:
             )
         )
         return CourseView(modules=modules)
+
+    def topics(
+        self,
+        module: str | None = None,
+        top_k: int = TOPICS_TOP_K_DEFAULT,
+    ) -> TopicsView:
+        self._reject_if_shutting_down()
+        if module is not None and type(module) is not str:
+            raise ApiError(
+                400,
+                "invalid_request",
+                "module must be a string",
+                {"module": "module must be a string"},
+            )
+        if type(top_k) is not int:
+            raise ApiError(
+                400,
+                "invalid_request",
+                "top_k must be an integer",
+                {"top_k": "top_k must be an integer"},
+            )
+        clamped_top_k = max(TOPICS_TOP_K_MIN, min(TOPICS_TOP_K_MAX, top_k))
+        module_filter = module if module else None
+
+        cfg = self._load_config()
+        snapshot = self._preflight_search(cfg)
+        if snapshot.state in ("missing", "empty"):
+            return TopicsView(topics=())
+        from .spread import extract_week_topics
+
+        try:
+            raw_topics = self._with_read_only_store(
+                cfg,
+                snapshot,
+                lambda store: extract_week_topics(
+                    store, module=module_filter, top_k=clamped_top_k
+                ),
+            )
+        except Exception as exc:
+            raise self._map_index_read_error(exc) from exc
+
+        return TopicsView(
+            topics=tuple(
+                WeekTopicDTO(
+                    module=str(item["module"]),
+                    week=int(item["week"]) if item["week"] is not None else None,
+                    doc_count=int(item["doc_count"]),
+                    terms=tuple(str(term) for term in item["terms"]),  # type: ignore[union-attr]
+                )
+                for item in raw_topics
+            )
+        )
 
     def _fetch_chunk(self, chunk_id: int) -> Any:
         self._reject_if_shutting_down()

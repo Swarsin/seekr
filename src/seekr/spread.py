@@ -2,8 +2,12 @@
 
 from __future__ import annotations
 
+import math
+import re
+from collections import Counter
 from collections.abc import Sequence
 from dataclasses import dataclass
+from typing import Any
 
 from .course import display_module
 from .models import Hit
@@ -14,6 +18,7 @@ __all__ = [
     "SPREAD_RELATIVE_MARGIN",
     "SpreadGroup",
     "compute_spread",
+    "extract_week_topics",
     "filter_spread_hits",
     "format_spread",
     "spread_to_dict",
@@ -191,6 +196,197 @@ def spread_to_dict(group: SpreadGroup) -> dict[str, object]:
         "first": group.first,
         "chunk_ids": list(group.chunk_ids),
     }
+
+
+_TOPIC_TOKEN_RE = re.compile(r"[^\W_]+", re.UNICODE)
+_MIN_TOPIC_TOKEN_LEN = 3
+
+# Common English function words excluded from TF-IDF weekly topic extraction.
+_TOPIC_STOPWORDS: frozenset[str] = frozenset(
+    {
+        "about", "above", "across", "after", "again", "against", "all",
+        "almost", "alone", "along", "already", "also", "although", "always",
+        "among", "and", "another", "any", "anybody", "anyone", "anything",
+        "anywhere", "are", "aren", "around", "because", "been", "before",
+        "behind", "being", "below", "beneath", "beside", "between", "beyond",
+        "both", "but", "can", "cannot", "could", "couldn", "did", "didn",
+        "does", "doesn", "doing", "don", "done", "down", "during", "each",
+        "either", "else", "enough", "etc", "even", "ever", "every",
+        "everybody", "everyone", "everything", "few", "for", "from",
+        "further", "get", "gets", "getting", "got", "had", "hadn", "has",
+        "hasn", "have", "haven", "having", "her", "here", "hers", "herself",
+        "him", "himself", "his", "how", "however", "into", "isn", "its",
+        "itself", "just", "least", "less", "let", "like", "likely", "made",
+        "make", "makes", "making", "many", "may", "might", "more", "most",
+        "mostly", "much", "must", "myself", "near", "neither", "never",
+        "next", "none", "nor", "not", "nothing", "now", "off", "often",
+        "once", "one", "only", "onto", "other", "others", "otherwise",
+        "our", "ours", "ourselves", "out", "over", "own", "per", "perhaps",
+        "please", "quite", "rather", "really", "said", "same", "say",
+        "says", "see", "seem", "seemed", "seeming", "seems", "seen",
+        "several", "shall", "she", "should", "shouldn", "show", "shown",
+        "since", "some", "somebody", "someone", "something", "sometimes",
+        "somewhere", "still", "such", "take", "taken", "than", "that",
+        "the", "their", "theirs", "them", "themselves", "then", "thence",
+        "there", "thereafter", "thereby", "therefore", "therein", "thereof",
+        "these", "they", "this", "those", "though", "through", "throughout",
+        "thru", "thus", "too", "toward", "towards", "under", "unless",
+        "until", "unto", "upon", "use", "used", "using", "various", "very",
+        "via", "was", "wasn", "way", "well", "were", "weren", "what",
+        "whatever", "when", "whence", "whenever", "where", "whereafter",
+        "whereas", "whereby", "wherein", "whereupon", "wherever", "whether",
+        "which", "while", "whither", "who", "whoever", "whole", "whom",
+        "whose", "why", "will", "with", "within", "without", "won",
+        "would", "wouldn", "yes", "yet", "you", "your", "yours", "yourself",
+        "yourselves", "two", "three", "four", "five", "six", "seven",
+        "eight", "nine", "ten",
+    }
+)
+
+
+def _topic_tokens(text: str) -> list[str]:
+    """Return casefolded alphabetic tokens of length >= 3 excluding stopwords."""
+    tokens: list[str] = []
+    for match in _TOPIC_TOKEN_RE.finditer(text):
+        token = match.group(0).casefold()
+        if (
+            len(token) < _MIN_TOPIC_TOKEN_LEN
+            or token in _TOPIC_STOPWORDS
+            or not any(ch.isalpha() for ch in token)
+        ):
+            continue
+        tokens.append(token)
+    return tokens
+
+
+def _resolve_topic_module(conn: Any, module: str) -> str | None:
+    """Match *module* against indexed module names (exact raw first, then display)."""
+    if not module:
+        return None
+    rows = conn.execute(
+        "SELECT DISTINCT module FROM documents WHERE module IS NOT NULL"
+    ).fetchall()
+    known = [str(row[0]) for row in rows]
+    if not known:
+        return None
+    for candidate in known:
+        if candidate == module:
+            return candidate
+    if module != module.strip():
+        return None
+    needle = display_module(module).casefold()
+    if not needle:
+        return None
+    matches = [
+        candidate
+        for candidate in known
+        if display_module(candidate).casefold() == needle
+    ]
+    if len(matches) == 1:
+        return matches[0]
+    return None
+
+
+def extract_week_topics(
+    store: Any,
+    *,
+    module: str | None = None,
+    top_k: int = 8,
+) -> list[dict[str, object]]:
+    """Compute top distinctive TF-IDF key terms per ``(module, week)`` bucket.
+
+    Reads indexed chunks directly from *store* without mutating the database or
+    loading any model.  Documents without a ``module`` label are omitted.
+    """
+    with store._lock:
+        conn = store._connection()
+        resolved_module: str | None = None
+        if module is not None and module != "":
+            resolved_module = _resolve_topic_module(conn, module)
+            if resolved_module is None:
+                return []
+        if resolved_module is not None:
+            rows = conn.execute(
+                """
+                SELECT d.module, d.week, d.id, c.text
+                FROM documents AS d
+                LEFT JOIN chunks AS c ON c.doc_id = d.id
+                WHERE d.module = ?
+                """,
+                (resolved_module,),
+            ).fetchall()
+        else:
+            rows = conn.execute(
+                """
+                SELECT d.module, d.week, d.id, c.text
+                FROM documents AS d
+                LEFT JOIN chunks AS c ON c.doc_id = d.id
+                WHERE d.module IS NOT NULL
+                """
+            ).fetchall()
+
+    if not rows:
+        return []
+
+    doc_ids_by_bucket: dict[tuple[str, int | None], set[int]] = {}
+    counts_by_bucket: dict[tuple[str, int | None], Counter[str]] = {}
+    for raw_module, raw_week, doc_id, chunk_text in rows:
+        key = (str(raw_module), int(raw_week) if raw_week is not None else None)
+        doc_ids_by_bucket.setdefault(key, set()).add(int(doc_id))
+        bucket_counts = counts_by_bucket.setdefault(key, Counter())
+        if isinstance(chunk_text, str) and chunk_text:
+            bucket_counts.update(_topic_tokens(chunk_text))
+
+    df: Counter[str] = Counter()
+    non_empty_buckets = 0
+    for bucket_counts in counts_by_bucket.values():
+        if bucket_counts:
+            non_empty_buckets += 1
+            df.update(bucket_counts.keys())
+
+    ordered_keys = sorted(
+        doc_ids_by_bucket,
+        key=lambda key: (
+            key[0].casefold(),
+            key[0],
+            key[1] is None,
+            key[1] if key[1] is not None else 0,
+        ),
+    )
+
+    limit = max(0, int(top_k))
+    results: list[dict[str, object]] = []
+    for key in ordered_keys:
+        mod_name, week_num = key
+        bucket_counts = counts_by_bucket[key]
+        if limit == 0 or not bucket_counts:
+            terms: list[str] = []
+        else:
+            distinctive: list[tuple[float, int, str]] = []
+            universal: list[tuple[float, int, str]] = []
+            for term, count in bucket_counts.items():
+                tf = 1.0 + math.log(count)
+                if non_empty_buckets > 1:
+                    idf = math.log(non_empty_buckets / df[term])
+                else:
+                    idf = 1.0
+                entry = (-(tf * idf), -count, term)
+                if idf > 0.0:
+                    distinctive.append(entry)
+                else:
+                    universal.append(entry)
+            ranked = distinctive if distinctive else universal
+            ranked.sort()
+            terms = [term for _, _, term in ranked[:limit]]
+        results.append(
+            {
+                "module": mod_name,
+                "week": week_num,
+                "doc_count": len(doc_ids_by_bucket[key]),
+                "terms": terms,
+            }
+        )
+    return results
 
 
 def format_spread(groups: Sequence[SpreadGroup]) -> str:
