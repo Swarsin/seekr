@@ -14,6 +14,10 @@ from .models import ExtractedUnit
 _KIND_BY_SUFFIX = {
     ".md": "markdown",
     ".markdown": "markdown",
+    ".html": "markdown",
+    ".htm": "markdown",
+    ".tex": "markdown",
+    ".org": "markdown",
     ".txt": "text",
     ".rst": "text",
     ".py": "code",
@@ -91,6 +95,19 @@ def extract(path: Path, kind: str) -> ExtractionResult:
     All other read and parse failures are reported as :class:`ExtractionError`.
     """
     source = Path(path)
+    suffix = source.suffix.lower()
+    if kind == "html" or (kind == "markdown" and suffix in {".html", ".htm"}):
+        from .extract_documents import extract_html
+
+        return extract_html(source)
+    if kind == "latex" or (kind == "markdown" and suffix == ".tex"):
+        from .extract_documents import extract_latex
+
+        return extract_latex(source)
+    if kind == "org" or (kind == "markdown" and suffix == ".org"):
+        from .extract_documents import extract_org
+
+        return extract_org(source)
     if kind in _TEXT_KINDS:
         text, warnings = _read_text(source)
         return ExtractionResult(

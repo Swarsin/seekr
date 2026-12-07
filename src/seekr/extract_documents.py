@@ -1,4 +1,4 @@
-"""Text extraction for Office documents (.docx, .pptx) and Jupyter notebooks (.ipynb)."""
+"""Text extraction for documents, notebooks and lightweight markup formats."""
 
 from __future__ import annotations
 
@@ -8,13 +8,21 @@ import re
 import xml.etree.ElementTree as ET
 import zipfile
 import zlib
+from html.parser import HTMLParser
 from pathlib import Path
 from typing import Any, BinaryIO
 
-from .extract import ExtractionError, ExtractionResult, os_open_path
+from .extract import ExtractionError, ExtractionResult, _read_text, os_open_path
 from .models import ExtractedUnit
 
-__all__ = ["extract_docx", "extract_notebook", "extract_pptx"]
+__all__ = [
+    "extract_docx",
+    "extract_html",
+    "extract_latex",
+    "extract_notebook",
+    "extract_org",
+    "extract_pptx",
+]
 
 _OLE2_MAGIC = b"\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1"
 _HEADING_STYLE_RE = re.compile(r"^heading\s+(\d+)$")
@@ -347,3 +355,340 @@ def extract_notebook(path: Path) -> ExtractionResult:
         )
 
     return ExtractionResult(units=units, warnings=[])
+
+
+# ---------------------------------------------------------------------------
+# HTML, LaTeX and Org
+# ---------------------------------------------------------------------------
+
+_HTML_HEADING_TAGS = {f"h{level}": level for level in range(1, 7)}
+_HTML_SKIP_TAGS = frozenset(
+    {"head", "script", "style", "noscript", "template", "title"}
+)
+_HTML_BLOCK_TAGS = frozenset(
+    {
+        "address",
+        "article",
+        "aside",
+        "blockquote",
+        "br",
+        "dd",
+        "div",
+        "dl",
+        "dt",
+        "figcaption",
+        "figure",
+        "footer",
+        "form",
+        "header",
+        "hr",
+        "li",
+        "main",
+        "nav",
+        "ol",
+        "p",
+        "pre",
+        "section",
+        "table",
+        "tbody",
+        "td",
+        "tfoot",
+        "th",
+        "thead",
+        "tr",
+        "ul",
+    }
+)
+
+
+class _HTMLTextExtractor(HTMLParser):
+    """Collect readable block text and Markdown-shaped headings from HTML."""
+
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=True)
+        self.lines: list[str] = []
+        self._skip_stack: list[str] = []
+        self._heading_level: int | None = None
+        self._heading_parts: list[str] = []
+        self._text_parts: list[str] = []
+
+    def handle_starttag(
+        self, tag: str, attrs: list[tuple[str, str | None]]
+    ) -> None:
+        tag = tag.lower()
+        if self._skip_stack:
+            if tag in _HTML_SKIP_TAGS:
+                self._skip_stack.append(tag)
+            return
+        if tag in _HTML_SKIP_TAGS:
+            self._skip_stack.append(tag)
+            return
+        if tag in _HTML_HEADING_TAGS:
+            self._flush()
+            self._heading_level = _HTML_HEADING_TAGS[tag]
+            self._heading_parts = []
+            return
+        if tag in _HTML_BLOCK_TAGS:
+            self._flush()
+
+    def handle_endtag(self, tag: str) -> None:
+        tag = tag.lower()
+        if self._skip_stack:
+            if tag in self._skip_stack:
+                while self._skip_stack:
+                    if self._skip_stack.pop() == tag:
+                        break
+            return
+        if tag in _HTML_HEADING_TAGS or tag in _HTML_BLOCK_TAGS:
+            self._flush()
+
+    def handle_data(self, data: str) -> None:
+        if self._skip_stack:
+            return
+        if self._heading_level is not None:
+            self._heading_parts.append(data)
+        else:
+            self._text_parts.append(data)
+
+    def finish(self) -> list[str]:
+        """Flush any trailing text and return the collected lines."""
+        self._flush()
+        return self.lines
+
+    def _flush(self) -> None:
+        if self._heading_level is not None:
+            title = _clean_inline("".join(self._heading_parts))
+            if title:
+                level = min(max(self._heading_level, 1), 6)
+                self.lines.append(f"{'#' * level} {title}")
+            self._heading_level = None
+            self._heading_parts = []
+        text = _clean_inline("".join(self._text_parts))
+        if text:
+            self.lines.append(text)
+        self._text_parts = []
+
+
+def extract_html(path: Path) -> ExtractionResult:
+    """Extract readable paragraphs and heading locators from an HTML file."""
+    source = Path(path)
+    text, warnings = _read_text(source)
+    parser = _HTMLTextExtractor()
+    try:
+        parser.feed(text)
+        parser.close()
+    except Exception as exc:  # noqa: BLE001 - malformed markup must not abort a sync.
+        warnings.append(f"malformed HTML in {source.name}: {exc}")
+    lines = parser.finish()
+    if not lines:
+        return ExtractionResult(units=[], warnings=warnings)
+    return ExtractionResult(
+        units=[ExtractedUnit(text="\n\n".join(lines), locator="", loc_start=0.0)],
+        warnings=warnings,
+    )
+
+
+_LATEX_HEADING_RE = re.compile(
+    r"\\(section|subsection|subsubsection)\*?[ \t]*\{"
+)
+_LATEX_HEADING_LEVELS = {"section": 1, "subsection": 2, "subsubsection": 3}
+_LATEX_DOCUMENT_RE = re.compile(r"\\begin\s*\{document\}")
+_LATEX_END_DOCUMENT_RE = re.compile(r"\\end\s*\{document\}")
+_LATEX_COMMENT_RE = re.compile(r"(?<!\\)%.*$")
+_LATEX_PREAMBLE_LINE_RE = re.compile(r"\s*\\(?:documentclass|usepackage)\b")
+_LATEX_INLINE_COMMANDS = (
+    "textbf|textit|emph|underline|texttt|textrm|textsf|textsc|textnormal|"
+    "text|mbox|caption|footnote|mathrm|mathbf|mathit|operatorname"
+)
+_LATEX_DROP_COMMANDS = (
+    "cite|citep|citet|citeauthor|citeyear|ref|eqref|pageref|label|"
+    "includegraphics|bibliography|bibliographystyle|index|glossary|"
+    "hypersetup|vspace|hspace|setlength|addtolength"
+)
+
+
+def _take_latex_group(
+    text: str, open_index: int, *, stop_at_newline: bool = False
+) -> tuple[str, int]:
+    """Return the contents of the braced group starting at *open_index*."""
+    if open_index >= len(text) or text[open_index] != "{":
+        return "", open_index
+    depth = 0
+    index = open_index
+    while index < len(text):
+        char = text[index]
+        if stop_at_newline and char == "\n":
+            return text[open_index + 1 : index], index
+        if char == "\\" and index + 1 < len(text):
+            index += 2
+            continue
+        if char == "{":
+            depth += 1
+        elif char == "}":
+            depth -= 1
+            if depth == 0:
+                return text[open_index + 1 : index], index + 1
+        index += 1
+    return text[open_index + 1 :], len(text)
+
+
+def _latex_inline_text(text: str) -> str:
+    """Reduce LaTeX markup to readable prose."""
+    text = re.sub(
+        r"\\href\s*\{([^{}]*)\}\s*\{([^{}]*)\}", lambda match: match.group(2), text
+    )
+    text = re.sub(r"\\url\s*\{([^{}]*)\}", lambda match: match.group(1), text)
+    for _ in range(3):
+        text = re.sub(
+            rf"\\(?:{_LATEX_INLINE_COMMANDS})\s*\{{([^{{}}]*)\}}",
+            lambda match: match.group(1),
+            text,
+        )
+    text = re.sub(
+        rf"\\(?:{_LATEX_DROP_COMMANDS})\*?\s*(?:\[[^\]]*\])?\s*\{{[^{{}}]*\}}",
+        "",
+        text,
+    )
+    text = re.sub(r"\\(?:begin|end)\s*\{[^{}]*\}", "\n", text)
+    text = re.sub(r"\\item\b", "\n", text)
+    text = re.sub(r"\\[a-zA-Z]+\*?", "", text)
+    for escaped, plain in (
+        ("\\\\", "\n"),
+        ("\\%", "%"),
+        ("\\&", "&"),
+        ("\\_", "_"),
+        ("\\#", "#"),
+        ("\\{", "{"),
+        ("\\}", "}"),
+        ("\\$", "$"),
+        ("\\ ", " "),
+        ("\\,", " "),
+        ("\\;", " "),
+        ("\\[", ""),
+        ("\\]", ""),
+    ):
+        text = text.replace(escaped, plain)
+    text = text.replace("{", "").replace("}", "").replace("$", "")
+    return text.replace("~", " ")
+
+
+def _replace_latex_headings(text: str) -> str:
+    parts: list[str] = []
+    index = 0
+    while True:
+        match = _LATEX_HEADING_RE.search(text, index)
+        if match is None:
+            parts.append(text[index:])
+            break
+        parts.append(text[index : match.start()])
+        content, end = _take_latex_group(
+            text, match.end() - 1, stop_at_newline=True
+        )
+        title = _clean_inline(_latex_inline_text(content))
+        if title:
+            level = _LATEX_HEADING_LEVELS[match.group(1)]
+            parts.append(f"\n{'#' * level} {title}\n")
+        else:
+            parts.append("\n")
+        index = end
+    return "".join(parts)
+
+
+def _strip_latex_preamble(text: str) -> str:
+    begin = _LATEX_DOCUMENT_RE.search(text)
+    if begin is not None:
+        text = text[begin.end() :]
+    else:
+        text = "\n".join(
+            line for line in text.splitlines() if not _LATEX_PREAMBLE_LINE_RE.match(line)
+        )
+    end = _LATEX_END_DOCUMENT_RE.search(text)
+    if end is not None:
+        text = text[: end.start()]
+    return text
+
+
+def _normalise_paragraph_lines(text: str) -> str:
+    lines: list[str] = []
+    for raw in text.splitlines():
+        line = _clean_inline(raw)
+        if line:
+            lines.append(line)
+        elif lines and lines[-1] != "":
+            lines.append("")
+    while lines and lines[-1] == "":
+        lines.pop()
+    return "\n".join(lines)
+
+
+def extract_latex(path: Path) -> ExtractionResult:
+    """Extract prose and section locators from a LaTeX source file."""
+    source = Path(path)
+    text, warnings = _read_text(source)
+    text = "\n".join(_LATEX_COMMENT_RE.sub("", line) for line in text.splitlines())
+    text = _strip_latex_preamble(text)
+    text = _replace_latex_headings(text)
+    text = _normalise_paragraph_lines(_latex_inline_text(text))
+    if not text:
+        return ExtractionResult(units=[], warnings=warnings)
+    return ExtractionResult(
+        units=[ExtractedUnit(text=text, locator="", loc_start=0.0)],
+        warnings=warnings,
+    )
+
+
+_ORG_HEADING_RE = re.compile(r"^(\*{1,6})[ \t]+(.*)$")
+_ORG_DRAWER_RE = re.compile(r"^:[A-Za-z0-9_-]+:$")
+_ORG_LINK_RE = re.compile(r"\[\[([^\[\]]+)\](?:\[([^\[\]]*)\])?\]")
+
+
+def _org_inline_text(text: str) -> str:
+    def link(match: re.Match[str]) -> str:
+        label = match.group(2)
+        return label if label is not None else match.group(1)
+
+    return _ORG_LINK_RE.sub(link, text)
+
+
+def extract_org(path: Path) -> ExtractionResult:
+    """Extract headings, prose and body text from an Org mode file."""
+    source = Path(path)
+    text, warnings = _read_text(source)
+    lines: list[str] = []
+    in_drawer = False
+    for raw in text.splitlines():
+        stripped = raw.strip()
+        heading = _ORG_HEADING_RE.match(raw)
+        if in_drawer:
+            if stripped.upper() == ":END:":
+                in_drawer = False
+                continue
+            if heading is None and stripped:
+                continue
+            in_drawer = False
+        if stripped.startswith("#+"):
+            continue
+        if stripped == "#" or stripped.startswith("# "):
+            continue
+        if _ORG_DRAWER_RE.match(stripped) and stripped.upper() != ":END:":
+            in_drawer = True
+            continue
+        if heading is not None:
+            title = _clean_inline(_org_inline_text(heading.group(2)))
+            if title:
+                level = min(len(heading.group(1)), 6)
+                lines.append(f"{'#' * level} {title}")
+            continue
+        body = _clean_inline(_org_inline_text(raw))
+        if body:
+            lines.append(body)
+        elif lines and lines[-1] != "":
+            lines.append("")
+    while lines and lines[-1] == "":
+        lines.pop()
+    if not lines:
+        return ExtractionResult(units=[], warnings=warnings)
+    return ExtractionResult(
+        units=[ExtractedUnit(text="\n".join(lines), locator="", loc_start=0.0)],
+        warnings=warnings,
+    )
