@@ -21,6 +21,10 @@ jobs:
           - os: macos-15-intel
             arch: x86_64
             target: x86_64-apple-darwin
+            # onnxruntime and PyMuPDF stopped publishing Intel macOS wheels
+            # after these releases; without the pins pip spends about an hour
+            # trying to build newer PyMuPDF releases from source first.
+            pip-constraints: onnxruntime==1.23.2 pymupdf==1.28.2
     runs-on: ${{ matrix.os }}
     defaults:
       run:
@@ -59,7 +63,17 @@ jobs:
           assert actual == os.environ["EXPECTED_ARCH"], actual
           sqlite3.connect(":memory:").enable_load_extension(False)
           PY
-      - run: python -m pip install ".[dev,desktop-build]"
+      - name: Install seekr with the desktop build tools
+        env:
+          PIP_CONSTRAINTS: ${{ matrix.pip-constraints }}
+        run: |
+          constraints=()
+          if [ -n "$PIP_CONSTRAINTS" ]; then
+            printf '%s\n' $PIP_CONSTRAINTS > "$RUNNER_TEMP/constraints.txt"
+            cat "$RUNNER_TEMP/constraints.txt"
+            constraints=(-c "$RUNNER_TEMP/constraints.txt")
+          fi
+          python -m pip install "${constraints[@]}" ".[dev,desktop-build]"
       - name: Explicit build-time provisioning and offline freeze
         run: |
           seekr models pull --yes
@@ -84,13 +98,28 @@ jobs:
       - run: cargo clippy --manifest-path desktop/src-tauri/Cargo.toml -- -D warnings
       - name: Install Tauri CLI
         run: cargo install tauri-cli --version "^2" --locked
-      - uses: tauri-apps/tauri-action@v1
-        with:
-          projectPath: desktop
-          tauriScript: cargo tauri
-          args: --target ${{ matrix.target }}
-          uploadWorkflowArtifacts: false
-          uploadUpdaterJson: false
+      - name: Build the installers
+        working-directory: desktop
+        env:
+          TARGET: ${{ matrix.target }}
+        # GitHub's macOS runners intermittently fail the DMG step with
+        # "hdiutil: create failed - Resource busy"; retry only that.
+        run: |
+          attempts=1
+          if [ "$RUNNER_OS" = macOS ]; then attempts=3; fi
+          log="$RUNNER_TEMP/tauri-build.log"
+          for attempt in $(seq 1 "$attempts"); do
+            if cargo tauri build --target "$TARGET" 2>&1 | tee "$log"; then
+              exit 0
+            fi
+            if [ "$attempt" -eq "$attempts" ] || ! grep -q 'bundle_dmg.sh' "$log"; then
+              exit 1
+            fi
+            echo "::warning::DMG bundling failed (attempt $attempt of $attempts); retrying in 15 s"
+            rm -rf "src-tauri/target/$TARGET/release/bundle/macos" \
+                   "src-tauri/target/$TARGET/release/bundle/dmg"
+            sleep 15
+          done
       - name: Gate each installer, not the combined bundle directory
         run: |
           python - <<'PY'
