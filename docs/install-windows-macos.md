@@ -57,8 +57,9 @@ seekr web
 | --- | --- | --- | --- |
 | Config (`config.toml`) | `%LOCALAPPDATA%\seekr` | `~/Library/Application Support/seekr` | `$XDG_CONFIG_HOME/seekr` (`~/.config/seekr`) |
 | Index | `%LOCALAPPDATA%\seekr` | `~/Library/Application Support/seekr` | `$XDG_DATA_HOME/seekr` (`~/.local/share/seekr`) |
+| State (`service.json`, pinned topics) | `%LOCALAPPDATA%\seekr` | `~/Library/Application Support/seekr` | `$XDG_STATE_HOME/seekr` (`~/.local/state/seekr`) |
 
-Set `SEEKR_CONFIG` to use a config file elsewhere. The service's runtime state file (`service.json`) is kept in the platform state directory.
+Set `SEEKR_CONFIG` to use a config file elsewhere, `SEEKR_DATA_DIR` to store the index database in another folder, and `SEEKR_STATE_DIR` to relocate runtime state such as `service.json` and pinned topics. A leading `~` is expanded. The service inherits these variables from the environment that starts it, so set them there when you start it at login.
 
 ## Use with an MCP client
 
