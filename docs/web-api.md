@@ -156,8 +156,10 @@ diagnosable security rule, not a missing-token accident.
   `1..20`, default `8`) query parameters, requiring strict percent-encoding and
   valid UTF-8 and rejecting empty query strings, duplicate keys, unknown
   parameters, malformed percent escapes (e.g. `%ZZ` or trailing `%`), invalid
-  UTF-8 sequences (e.g. `%FF`), or non-integer `top_k` values. Missing or
-  malformed query strings return `400 invalid_request` (after
+  UTF-8 sequences (e.g. `%FF`), or non-integer `top_k` values. An omitted query
+  string is valid on `GET /api/topics` (returning all modules with default
+  `top_k = 8`), while a missing query string on preview routes or any malformed
+  query string returns `400 invalid_request` (after
   Host/Origin/Fetch-Metadata/token checks). All other known routes require exact
   request targets and reject any query string with `400 invalid_request`.
 - Request bodies and document text are never logged. Error messages must be
