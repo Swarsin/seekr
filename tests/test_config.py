@@ -229,7 +229,9 @@ class ConfigLoadingTests(unittest.TestCase):
 
     def test_week_pattern_and_course_structure_load(self) -> None:
         defaults = Config()
-        self.assertEqual(defaults.week_pattern, r"^(?:week|wk|w)[\s_-]*0*(\d{1,2})\b")
+        self.assertEqual(
+            defaults.week_pattern, r"^(?:week|wk|w)[\s_-]*0*(\d{1,2})(?![^\W_])"
+        )
         self.assertIs(defaults.course_structure, True)
 
         with tempfile.TemporaryDirectory() as tmp:

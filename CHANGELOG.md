@@ -51,6 +51,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   unchanged unless you opt in with `ocr_mode` and `ocr_min_words`.
 
 ### Fixed
+- Week folders whose number is followed by an underscore, such as
+  `week_3_regression` or `Week03_Intro`, now get their week label; before, they
+  had none, and directly under an indexed folder each one was listed as its own
+  module. Existing indexes that use the default `week_pattern` are relabelled on
+  the next sync without re-embedding.
 - The web preview is a split beside the results at the desktop window's default
   1100×760 size and a slide-over drawer with a backdrop below 860px; Close,
   Escape, or a backdrop click dismisses it and returns focus to the card.
