@@ -76,6 +76,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   of failing without guidance.
 - PDF extraction isolates page read errors, so one corrupt page no longer fails
   the whole document.
+- YAML front matter in Markdown files is no longer read as headings, so results
+  from notes that start with it are not labelled with their last metadata line
+  (such as `§tags: [ml]`). Files already indexed pick this up when they change
+  or after `seekr reindex`.
 
 ### Performance
 - FTS5 searches use a tiered all-term to any-term query backoff, roughly

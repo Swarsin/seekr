@@ -188,6 +188,33 @@ def test_markdown_word_coverage_and_size_limits(cfg: Config, blocks: list[tuple[
 
 @_HYPOTHESIS_SETTINGS
 @given(
+    keys=st.lists(st.from_regex(r"[a-z]{1,8}", fullmatch=True), min_size=1, max_size=5),
+    values=st.lists(_word_token(), min_size=5, max_size=5),
+    headings=st.lists(
+        st.tuples(st.integers(min_value=1, max_value=6), _word_token()), max_size=6
+    ),
+)
+def test_front_matter_leaves_body_sections_unchanged(
+    keys: list[str], values: list[str], headings: list[tuple[int, str]]
+) -> None:
+    front = ["---", *(f"{key}: {value}" for key, value in zip(keys, values)), "---"]
+    body = [line for level, title in headings for line in (f"{'#' * level} {title}", "words")]
+
+    def sections(lines: list[str]) -> list[tuple[str, float, str]]:
+        unit = ExtractedUnit(text="\n".join(lines), locator="", loc_start=0.0)
+        return [
+            (item.locator, item.loc_start, item.text)
+            for item in chunk("markdown", [unit], Config())
+        ]
+
+    assert sections(front + body) == [
+        ("", 1.0, " ".join(front)),
+        *((locator, line + len(front), text) for locator, line, text in sections(body)),
+    ]
+
+
+@_HYPOTHESIS_SETTINGS
+@given(
     cfg=_chunk_cfg(),
     cue_word_lists=st.lists(
         st.one_of(

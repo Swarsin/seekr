@@ -7,6 +7,7 @@ Chunk kinds
 ``markdown``
     Sections keyed by their heading path (``§A > B``), windowed when long.
     ``loc_start`` is the source line of the first word in the chunk.
+    Leading YAML front matter is kept as text but never read as headings.
 ``word``
     Markdown-shaped extraction chunked like Markdown, falling back to
     ``¶<line>`` when a chunk has no heading locator.
@@ -235,6 +236,11 @@ _SETEXT_UNDERLINE = re.compile(r"^ {0,3}(=+|-+)[ \t]*$")
 _FENCE_START = re.compile(r"^ {0,3}(`{3,}|~{3,})")
 _LIST_PREFIX = re.compile(r"^(?:[-*+]|\d+[.)])\s+")
 _CLOSING_HASHES = re.compile(r"[ \t]+#+[ \t]*$")
+_FRONT_MATTER_OPEN = re.compile(r"^---[ \t]*$")
+_FRONT_MATTER_CLOSE = re.compile(r"^(?:---|\.\.\.)[ \t]*$")
+_FRONT_MATTER_KEY = re.compile(r"^[^\s#:\-][^:]*:(?:[ \t]|$)")
+# Comments, indented values, list items and the end of a multi-line flow value.
+_FRONT_MATTER_OTHER = re.compile(r"^(?:#|[ \t]|-[ \t]|[\]}])")
 
 
 def _fence_marker(line: str) -> tuple[str, int] | None:
@@ -243,6 +249,30 @@ def _fence_marker(line: str) -> tuple[str, int] | None:
         return None
     marker = match.group(1)
     return marker[0], len(marker)
+
+
+def _front_matter_end(lines: list[str]) -> int:
+    """Return the index just past leading YAML front matter, or 0 without any.
+
+    A leading ``---`` can also be a thematic break, so every line up to the
+    closing marker has to look like YAML and at least one has to be a key.
+    """
+    if not lines or _FRONT_MATTER_OPEN.match(lines[0]) is None:
+        return 0
+    has_key = False
+    has_content = False
+    for index in range(1, len(lines)):
+        line = lines[index]
+        if _FRONT_MATTER_CLOSE.match(line):
+            return index + 1 if has_key or not has_content else 0
+        if not line.strip():
+            continue
+        has_content = True
+        if _FRONT_MATTER_KEY.match(line):
+            has_key = True
+        elif _FRONT_MATTER_OTHER.match(line) is None:
+            return 0
+    return 0
 
 
 def _setext_level(lines: list[str], index: int) -> int | None:
@@ -278,7 +308,9 @@ def _markdown_sections(text: str) -> list[tuple[str, int, int]]:
     locator = ""
     section_start = 0
     fence: tuple[str, int] | None = None
-    index = 0
+    # Front matter stays searchable as preamble text, but its closing ``---``
+    # is not a setext underline and its ``#`` comments are not headings.
+    index = _front_matter_end(lines)
 
     def flush(end: int) -> None:
         if end > section_start and any(line.strip() for line in lines[section_start:end]):
