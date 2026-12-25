@@ -1363,6 +1363,24 @@ class CourseLabelIndexTests(_IndexerTestCase):
         self.assertEqual(self.doc_label("ml/lecture3/b.md"), ("ml", 3))
         self.assertFalse(indexer2.relabel_if_needed())
 
+    def test_upgrading_default_week_pattern_relabels_underscore_titled_weeks(self) -> None:
+        self.write_course("week_3_regression/a.md", "least squares notes")
+        old_default = r"^(?:week|wk|w)[\s_-]*0*(\d{1,2})\b"
+        old_cfg = replace(self._config(roots=(self.course,)), week_pattern=old_default)
+        Indexer(self.store, self.embedder, old_cfg).sync([self.course])
+        calls = len(self.embedder.calls)
+        self.assertEqual(
+            self.doc_label("week_3_regression/a.md"), ("week_3_regression", None)
+        )
+
+        report = Indexer(
+            self.store, self.embedder, self._config(roots=(self.course,))
+        ).sync([self.course])
+
+        self.assertEqual(report.unchanged, 1)
+        self.assertEqual(len(self.embedder.calls), calls)
+        self.assertEqual(self.doc_label("week_3_regression/a.md"), ("course", 3))
+
     def test_course_structure_false_clears_labels(self) -> None:
         a_md = self.write_course("ml/week2/a.md", "ml notes")
         self.write_course("ds/week1/b.md", "ds notes")

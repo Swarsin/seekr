@@ -9,7 +9,9 @@ from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
-DEFAULT_WEEK_PATTERN: str = r"^(?:week|wk|w)[\s_-]*0*(\d{1,2})\b"
+# The lookahead ends the number like ``\b`` but also accepts an underscore, which
+# regexes count as a word character: ``week_3_intro`` is week 3, ``week3b`` is not.
+DEFAULT_WEEK_PATTERN: str = r"^(?:week|wk|w)[\s_-]*0*(\d{1,2})(?![^\W_])"
 
 MATERIAL_TYPES: tuple[str, ...] = ("lecture", "notes", "past_paper", "coursework", "lab")
 

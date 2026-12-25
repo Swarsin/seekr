@@ -41,9 +41,33 @@ class LabelForTests(unittest.TestCase):
         ]:
             self.check(f"ml/{folder}/a.md", "ml", n)
 
+    def test_week_followed_by_underscore_title(self) -> None:
+        for folder, n in [
+            ("week_3_regression", 3),
+            ("Week03_Intro", 3),
+            ("wk-2_trees", 2),
+            ("W10_revision", 10),
+            ("week_4_", 4),
+        ]:
+            with self.subTest(folder=folder):
+                self.check(f"ml/{folder}/a.md", "ml", n)
+
+    def test_underscore_titled_week_is_not_a_module(self) -> None:
+        self.check("week_3_regression/a.md", "ai-course", 3)
+
     def test_not_weeks(self) -> None:
-        for folder in ("weekly-notes", "week123", "web", "w"):
-            self.check(f"ml/{folder}/a.md", "ml", None)
+        for folder in (
+            "weekly-notes",
+            "week123",
+            "web",
+            "w",
+            "week3b",
+            "week2024_archive",
+            "w2v_models",
+            "week3é",
+        ):
+            with self.subTest(folder=folder):
+                self.check(f"ml/{folder}/a.md", "ml", None)
 
     def test_nearest_ancestor_wins(self) -> None:
         self.check("ml/week2/extra/week5/a.md", "ml", 5)
