@@ -168,6 +168,59 @@ class MarkdownChunkTests(unittest.TestCase):
         self.assertEqual([item.locator for item in chunks], ["\u00a7Setext title"])
         self.assertIn("body", chunks[0].text)
 
+    def test_front_matter_is_not_a_heading(self) -> None:
+        text = (
+            "---\ntitle: Week 4\ntags: [ml, regression]\n---\n\n"
+            "Opening words.\n\n### Ridge\n\nPenalty words.\n"
+        )
+
+        chunks = chunk("markdown", [_unit(text)], Config())
+
+        self.assertEqual([item.locator for item in chunks], ["", "\u00a7Ridge"])
+        self.assertEqual([item.loc_start for item in chunks], [1.0, 8.0])
+        self.assertIn("tags: [ml, regression]", chunks[0].text)
+        self.assertIn("Opening words.", chunks[0].text)
+
+    def test_front_matter_yaml_shapes_are_recognised(self) -> None:
+        blocks = {
+            "comment": "# generated file\ntitle: A",
+            "list at column zero": "tags:\n- ml\n- stats",
+            "indented list": "tags:\n  - ml\n  - stats",
+            "block scalar": "summary: >\n  # folded\n  text\n\ndate: 2026-01-15",
+            "key with spaces": "due date: 2026-01-15",
+            "quoted key": '"title": A',
+            "multi-line flow list": "tags: [\n  ml,\n]",
+            "empty": "",
+        }
+        for name, block in blocks.items():
+            for closing in ("---", "--- ", "..."):
+                with self.subTest(name, closing=closing):
+                    body = f"{block}\n" if block else ""
+                    text = f"---\n{body}{closing}\n# Real\n\nwords\n"
+
+                    chunks = chunk("markdown", [_unit(text)], Config())
+
+                    self.assertEqual([item.locator for item in chunks], ["", "\u00a7Real"])
+
+    def test_leading_thematic_break_is_not_front_matter(self) -> None:
+        cases = {
+            "title slide": ("---\n# Title\n---\nwords\n", ["", "\u00a7Title"]),
+            "prose": (
+                "---\nNote: read this\nplain prose\n\n# A\n\nwords\n\n---\nmore\n",
+                ["", "\u00a7A"],
+            ),
+            "never closed": ("---\ntitle: A\n\n# B\n\nwords\n", ["", "\u00a7B"]),
+            "not on the first line": (
+                "intro\n\n---\ntitle: A\n---\nwords\n",
+                ["", "\u00a7title: A"],
+            ),
+        }
+        for name, (text, locators) in cases.items():
+            with self.subTest(name):
+                chunks = chunk("markdown", [_unit(text)], Config())
+
+                self.assertEqual([item.locator for item in chunks], locators)
+
 
 @unittest.skipUnless(_PYTHON_AST_READY, _PYTHON_AST_REASON)
 class RealTreeSitterCodeChunkTests(unittest.TestCase):
