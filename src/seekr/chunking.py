@@ -238,9 +238,11 @@ _LIST_PREFIX = re.compile(r"^(?:[-*+]|\d+[.)])\s+")
 _CLOSING_HASHES = re.compile(r"[ \t]+#+[ \t]*$")
 _FRONT_MATTER_OPEN = re.compile(r"^---[ \t]*$")
 _FRONT_MATTER_CLOSE = re.compile(r"^(?:---|\.\.\.)[ \t]*$")
-_FRONT_MATTER_KEY = re.compile(r"^[^\s#:\-][^:]*:(?:[ \t]|$)")
-# Comments, indented values, list items and the end of a multi-line flow value.
-_FRONT_MATTER_OTHER = re.compile(r"^(?:#|[ \t]|-[ \t]|[\]}])")
+_FRONT_MATTER_KEY = re.compile(r"^[^\s#:\-*&!|>%@`,\[\]{}?][^:]*:(?:[ \t]+(.*))?$")
+_FRONT_MATTER_PLAIN_KEY = re.compile(r"""^(?:[\w.-]+|"[^"]*"|'[^']*'):""")
+_FRONT_MATTER_LIST_ITEM = re.compile(r"^-(?:[ \t]|$)")
+# Indented values and the end of a multi-line flow value.
+_FRONT_MATTER_NESTED = re.compile(r"^[ \t\]}]")
 
 
 def _fence_marker(line: str) -> tuple[str, int] | None:
@@ -254,25 +256,54 @@ def _fence_marker(line: str) -> tuple[str, int] | None:
 def _front_matter_end(lines: list[str]) -> int:
     """Return the index just past leading YAML front matter, or 0 without any.
 
-    A leading ``---`` can also be a thematic break, so every line up to the
-    closing marker has to look like YAML and at least one has to be a key.
+    A leading ``---`` can also be a thematic break followed by real headings, so
+    unclear blocks are not front matter. The block has to start with a key right
+    after the marker, every line has to look like YAML, and one key has to be a
+    single word or quoted (``Chapter 1: Intro`` alone is a setext heading).
     """
     if not lines or _FRONT_MATTER_OPEN.match(lines[0]) is None:
         return 0
-    has_key = False
-    has_content = False
+    has_key = has_plain_key = allows_list = False
     for index in range(1, len(lines)):
         line = lines[index]
         if _FRONT_MATTER_CLOSE.match(line):
-            return index + 1 if has_key or not has_content else 0
+            return index + 1 if has_plain_key or index == 1 else 0
         if not line.strip():
+            if index == 1:
+                return 0
             continue
-        has_content = True
-        if _FRONT_MATTER_KEY.match(line):
+        if _ATX_HEADING.match(line) and not line[0].isspace():
+            if not has_key or not _is_front_matter_comment(lines, index):
+                return 0
+            continue
+        if line.startswith("#"):
+            continue
+        key = _FRONT_MATTER_KEY.match(line)
+        if key is not None:
             has_key = True
-        elif _FRONT_MATTER_OTHER.match(line) is None:
+            has_plain_key = has_plain_key or _FRONT_MATTER_PLAIN_KEY.match(line) is not None
+            # Only a key without a value of its own can hold a list.
+            value = key.group(1) or ""
+            allows_list = not value or value.startswith("#")
+        elif _FRONT_MATTER_LIST_ITEM.match(line):
+            if not allows_list:
+                return 0
+        elif not has_key or _FRONT_MATTER_NESTED.match(line) is None:
             return 0
     return 0
+
+
+def _is_front_matter_comment(lines: list[str], index: int) -> bool:
+    """Tell a ``# comment`` between YAML lines from a Markdown heading.
+
+    Headings have several ``#`` or stand next to a blank line or a divider.
+    """
+    if lines[index].startswith("##") or index + 1 >= len(lines):
+        return False
+    after = lines[index + 1]
+    return bool(
+        lines[index - 1].strip() and after.strip() and not _FRONT_MATTER_CLOSE.match(after)
+    )
 
 
 def _setext_level(lines: list[str], index: int) -> int | None:

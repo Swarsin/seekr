@@ -183,13 +183,22 @@ class MarkdownChunkTests(unittest.TestCase):
 
     def test_front_matter_yaml_shapes_are_recognised(self) -> None:
         blocks = {
-            "comment": "# generated file\ntitle: A",
+            "comment between keys": "title: A\n# generated\n# by a tool\ndate: 2026-01-15",
+            "commented-out key": "#draft: true\ntitle: A",
             "list at column zero": "tags:\n- ml\n- stats",
+            "list after a key comment": "tags: # topics\n- ml",
             "indented list": "tags:\n  - ml\n  - stats",
             "block scalar": "summary: >\n  # folded\n  text\n\ndate: 2026-01-15",
-            "key with spaces": "due date: 2026-01-15",
-            "quoted key": '"title": A',
+            "literal scalar": "abstract: |\n  First line.\n\n  Key: second line.\nlang: en",
+            "wrapped value": "title: A long\n  title\ndate: 2026-01-15",
+            "key with spaces": "title: A\ndue date: 2026-01-15",
+            "quoted key": '"due date": 2026-01-15',
             "multi-line flow list": "tags: [\n  ml,\n]",
+            "obsidian": "aliases:\n  - Trees\ntags:\n  - ml\ncssclasses: []\nrelated: \"[[Bagging]]\"",
+            "jekyll": "layout: post\ntitle:  \"Trees: a tour\"\ndate:   2026-01-15 10:00:00 +0000\n"
+            "categories: ml stats",
+            "quarto": "title: Trees\nformat:\n  html:\n    toc: true\n    # nested comment\n"
+            "    code-fold: true\nexecute:\n  echo: false\nbibliography: refs.bib",
             "empty": "",
         }
         for name, block in blocks.items():
@@ -213,6 +222,55 @@ class MarkdownChunkTests(unittest.TestCase):
             "not on the first line": (
                 "intro\n\n---\ntitle: A\n---\nwords\n",
                 ["", "\u00a7title: A"],
+            ),
+        }
+        for name, (text, locators) in cases.items():
+            with self.subTest(name):
+                chunks = chunk("markdown", [_unit(text)], Config())
+
+                self.assertEqual([item.locator for item in chunks], locators)
+
+    def test_headings_between_dividers_are_kept(self) -> None:
+        lecture = (
+            "# Lecture 3: Decision Trees\n\n{meta}\n\n## Splitting criteria\n\n"
+            "- Gini impurity\n- Information gain\n\n## Pruning\n\n"
+            "- Reduced error pruning\n\n---\n\n# Lecture 4\n\n- Bagging\n"
+        )
+        top = "\u00a7Lecture 3: Decision Trees"
+        lecture_locators = [
+            "", top, f"{top} > Splitting criteria", f"{top} > Pruning", "\u00a7Lecture 4"
+        ]
+        scalar = lecture.format(meta="Lecturer: Dr Smith")
+        empty = lecture.format(meta="Topics:")
+        cases = {
+            "lecture": (f"---\n\n{scalar}", lecture_locators),
+            "lecture without blank line": (f"---\n{scalar}", lecture_locators),
+            "lecture with empty value": (f"---\n{empty}", lecture_locators),
+            "compact title and date": (
+                "---\n# Lecture 3\nDate: 2026-01-15\n---\nwords\n",
+                ["", "\u00a7Lecture 3", "\u00a7Lecture 3 > Date: 2026-01-15"],
+            ),
+            "heading after a key": (
+                "---\nCourse: ML\n\n# Lecture 3\nDate: 2026-01-15\n\n---\nwords\n",
+                ["", "\u00a7Lecture 3"],
+            ),
+            "subheading directly after a key": (
+                "---\nCourse: ML\n## Lecture 3\nDate: 2026-01-15\n\n---\nwords\n",
+                ["", "\u00a7Lecture 3"],
+            ),
+            "heading before the divider": (
+                "---\nCourse: ML\n# Lecture 3\n---\nwords\n",
+                ["", "\u00a7Lecture 3"],
+            ),
+            "list under a heading": (
+                "---\nCourse: ML\n# Lecture 3\n- Trees\n---\nwords\n",
+                ["", "\u00a7Lecture 3"],
+            ),
+            "setext": (
+                "---\n\nChapter 1: Intro\n---\nwords\n", ["", "\u00a7Chapter 1: Intro"]
+            ),
+            "setext without blank line": (
+                "---\nChapter 1: Intro\n---\nwords\n", ["", "\u00a7Chapter 1: Intro"]
             ),
         }
         for name, (text, locators) in cases.items():
