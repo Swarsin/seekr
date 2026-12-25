@@ -94,11 +94,10 @@ class PathsTests(unittest.TestCase):
             self.assertEqual(paths.service_file(platform="win32").name, "service.json")
 
     def test_darwin_dirs_under_library(self) -> None:
-        with (
-            mock.patch.dict(os.environ, {}, clear=True),
-            mock.patch("pathlib.Path.home", return_value=Path("/Users/u")),
-            mock.patch("os.path.expanduser", lambda p: p.replace("~", "/Users/u", 1)),
-        ):
+        # Set the home folder as the OS does (USERPROFILE on Windows): without HOME,
+        # platformdirs may read the password database instead of calling expanduser.
+        home = {"HOME": "/Users/u", "USERPROFILE": "/Users/u"}
+        with mock.patch.dict(os.environ, home, clear=True):
             self.assertEqual(
                 paths.data_dir(platform="darwin"),
                 Path("/Users/u/Library/Application Support/seekr"),
